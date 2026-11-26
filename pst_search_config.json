@@ -13,7 +13,8 @@
   "received_time": "",
   "domains_file": "C:\\Users\\prinv\\PycharmProjects\\pst_processing\\domains.txt",
   "phrases_file": "C:\\Users\\npri002\\PycharmProjects\\pst_processing\\phrases.txt",
-  "date_range": "",
+  "domains_date_range": "",
+  "phrases_date_range": "",
   "verbose": true,
   "deduplicate": true
 }

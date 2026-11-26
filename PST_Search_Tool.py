@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 
 """
 Графический инструмент для многопоточного поиска в PST-файлах.
@@ -25,6 +26,7 @@ import threading
 import zipfile
 from datetime import datetime, timezone, timedelta
 from email.header import decode_header
+from email.utils import getaddresses
 from tkinter import *
 from tkinter import ttk, filedialog, messagebox
 
@@ -51,10 +53,10 @@ init(autoreset=True)
 GMT3 = timezone(timedelta(hours=3))
 EMAIL_REGEX = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
 CHARSET_REGEX = re.compile(r'charset=["\']?([a-zA-Z0-9._-]+)["\']?', re.IGNORECASE)
-CYRILLIC_REGEX = re.compile(r'[а-яА-ЯёЁ]')
+CYRILLIC_REGEX = re.compile(r'[а-яА-ЯёЁґҐєЄіІїЇўЎ]')
 
-# Блокировка для безопасной инициализации C-дескрипторов libpff в многопоточной среде
-PYPFF_OPEN_LOCK = threading.Lock()
+# Блокировка для безопасной работы с C-дескрипторами libpff в многопоточной среде
+PYPFF_LOCK = threading.Lock()
 
 # MAPI теги имён вложений (в порядке приоритета)
 MAPI_ATTACH_NAME_TAGS = (
@@ -108,6 +110,34 @@ def unescape_html_entities(text):
     return result.replace('\xa0', ' ')
 
 
+def safe_to_str(val):
+    """Безопасно приводит значение из pypff (str, bytes или None) к очищенной строке."""
+    if val is None:
+        return ""
+    if isinstance(val, (bytes, bytearray)):
+        return decode_mapi_bytes(val).strip()
+    return str(val).strip()
+
+
+def _score_decoded_text(text):
+    """
+    Оценивает качество декодированной строки для выбора оптимальной кодировки.
+    Штрафует символы замены (\\ufffd), управляющие символы (Cc), форматные (Cf: BOM, ZWSP),
+    символы приватных областей (Co) и unassigned (Cn). Поощряет кириллицу и печатные символы.
+    """
+    if not text:
+        return (-10 ** 9, 0, 0)
+    replacements = text.count('\ufffd')
+    ctrl_chars = sum(
+        1 for ch in text
+        if ch not in ('\r', '\n', '\t')
+        and unicodedata.category(ch) in ('Cc', 'Cf', 'Co', 'Cn')
+    )
+    cyr_count = len(CYRILLIC_REGEX.findall(text))
+    printable_count = sum(1 for ch in text if ch.isprintable() or ch in ('\r', '\n', '\t'))
+    return (-replacements * 100 - ctrl_chars * 50, cyr_count, printable_count)
+
+
 def decode_mime_string(mime_string):
     """Декодирует MIME-строку."""
     if not mime_string or mime_string == "No value":
@@ -125,7 +155,11 @@ def decode_mime_string(mime_string):
 
 
 def decode_mapi_bytes(raw_data):
-    """Декодирует байты MAPI-строки (UTF-16LE с возможным нуль-терминатором или однобайтовые кодировки)."""
+    """
+    Декодирует байты MAPI-строки (UTF-16LE или однобайтовые кодировки).
+    Корректно распознаёт как кириллицу в UTF-16LE (старший байт 0x04),
+    так и короткие ANSI/ASCII строки чётной длины (PT_STRING8) без превращения в CJK.
+    """
     if raw_data is None:
         return ""
     if isinstance(raw_data, str):
@@ -133,23 +167,55 @@ def decode_mapi_bytes(raw_data):
     if not isinstance(raw_data, (bytes, bytearray)):
         return str(raw_data).rstrip('\x00').strip()
 
-    if len(raw_data) >= 2 and len(raw_data) % 2 == 0:
+    data = bytes(raw_data)
+    if not data:
+        return ""
+
+    # Явный BOM UTF-16
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
         try:
-            text = raw_data.decode('utf-16le').rstrip('\x00').strip()
-            if text and '\ufffd' not in text:
-                return text
+            return data.decode('utf-16').rstrip('\x00').strip()
         except UnicodeDecodeError:
             pass
 
+    # Проверяем признаки UTF-16LE: чётная длина и преобладание 0x00 (ASCII/пунктуация)
+    # или 0x04 (кириллица) на нечётных позициях
+    if len(data) >= 2 and len(data) % 2 == 0:
+        odd_bytes = data[1::2]
+        utf16_markers = odd_bytes.count(0x00) + odd_bytes.count(0x04)
+        if utf16_markers >= max(1, len(odd_bytes) // 2):
+            try:
+                text = data.decode('utf-16le').rstrip('\x00').strip()
+                if text:
+                    ctrl_chars = sum(
+                        1 for ch in text
+                        if ch not in ('\r', '\n', '\t')
+                        and unicodedata.category(ch) in ('Cc', 'Cf', 'Co', 'Cn')
+                    )
+                    if ctrl_chars == 0:
+                        return text
+            except UnicodeDecodeError:
+                pass
+
+    # Перебираем однобайтовые и UTF-8 кандидаты со скорингом качества текста
+    best_text = None
+    best_score = None
     for enc in ('utf-8', 'cp1251', 'koi8-r', 'latin1'):
         try:
-            return raw_data.decode(enc).rstrip('\x00').strip()
+            decoded = data.decode(enc).rstrip('\x00').strip()
+            score = _score_decoded_text(decoded)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_text = decoded
         except UnicodeDecodeError:
             continue
-    return raw_data.decode('utf-8', errors='replace').rstrip('\x00').strip()
+
+    if best_text is not None:
+        return best_text
+    return data.decode('utf-8', errors='replace').rstrip('\x00').strip()
 
 
-def read_mapi_record_sets_tags(obj, target_tags):
+def read_mapi_record_sets_tags(obj, target_tags, log_callback=None):
     """
     Универсальное чтение указанных MAPI-тегов из record_sets любого объекта pypff
     (message, attachment, recipient). Возвращает словарь {tag: decoded_str}.
@@ -195,8 +261,9 @@ def read_mapi_record_sets_tags(obj, target_tags):
                 val_str = decode_mapi_bytes(raw_val)
                 if val_str:
                     found[etype] = val_str
-    except Exception:
-        pass
+    except Exception as e:
+        if log_callback:
+            log_callback(f"    [DEBUG] Ошибка чтения MAPI record_sets: {e}")
     return found
 
 
@@ -215,7 +282,7 @@ def extract_charset_from_headers(headers_lines):
 def decode_body_bytes(raw_bytes, hinted_charset=None):
     """
     Интеллектуально декодирует байты тела письма с автоопределением кодировки
-    (UTF-8, Windows-1251, KOI8-R, CP866, UTF-16), исключая появление символов .
+    (UTF-8, Windows-1251, KOI8-R, CP866, UTF-16), исключая появление символов замены.
     """
     if raw_bytes is None:
         return ""
@@ -256,15 +323,27 @@ def decode_body_bytes(raw_bytes, hinted_charset=None):
     for enc in candidates:
         try:
             decoded = data.decode(enc)
-            cyr_count = len(CYRILLIC_REGEX.findall(decoded))
-            valid_decodings.append((cyr_count, enc, decoded))
+            score = _score_decoded_text(decoded)
+            valid_decodings.append((score, enc, decoded))
         except (UnicodeDecodeError, LookupError):
             continue
 
     if valid_decodings:
-        for cyr_count, enc, decoded in valid_decodings:
-            if enc == 'utf-8':
+        # 1. UTF-8 успешно декодировался строго и без штрафов — сильное свидетельство,
+        #    что именно так и было закодировано. Реальный cp1251/koi8-r текст с кириллицей
+        #    почти никогда не образует валидных utf-8 последовательностей.
+        for score, enc, decoded in valid_decodings:
+            if enc == 'utf-8' and score[0] == 0:
                 return decoded
+        # 2. Доверяем явно объявленному charset
+        explicit_hints = {
+            c.lower().replace('windows-', 'cp')
+            for c in (hinted_charset, meta_charset) if c
+        }
+        for score, enc, decoded in valid_decodings:
+            if enc in explicit_hints and score[0] == 0:
+                return decoded
+        # 3. Лучший по скорингу
         valid_decodings.sort(key=lambda item: item[0], reverse=True)
         return valid_decodings[0][2]
 
@@ -273,9 +352,7 @@ def decode_body_bytes(raw_bytes, hinted_charset=None):
     for enc in candidates:
         try:
             decoded = data.decode(enc, errors='replace')
-            replacements = decoded.count('\ufffd')
-            cyr_count = len(CYRILLIC_REGEX.findall(decoded))
-            score = (-replacements, cyr_count)
+            score = _score_decoded_text(decoded)
             if best_score is None or score > best_score:
                 best_score = score
                 best_text = decoded
@@ -294,13 +371,21 @@ def get_header_value(headers, header_name):
     values = []
     current = None
     for line in headers:
-        line_lower = line.strip().lower()
+        if not line:
+            if current is not None:
+                values.append(current)
+                current = None
+            continue
+        if line[0] in (' ', '\t'):
+            if current is not None:
+                current += ' ' + line.strip()
+            continue
+
+        line_lower = line.lstrip().lower()
         if line_lower.startswith(header_lower + ':'):
             if current is not None:
                 values.append(current)
             current = line.split(':', 1)[1].strip() if ':' in line else ""
-        elif current is not None and (line.startswith(' ') or line.startswith('\t')):
-            current += ' ' + line.strip()
         elif current is not None:
             values.append(current)
             current = None
@@ -318,7 +403,7 @@ def get_header_value(headers, header_name):
     return result if result else [""]
 
 
-def safe_get_transport_headers(message):
+def safe_get_transport_headers(message, log_callback=None):
     """Безопасно извлекает транспортные заголовки (у pypff.item для встреч/задач этого метода нет)."""
     if hasattr(message, 'get_transport_headers'):
         try:
@@ -326,9 +411,26 @@ def safe_get_transport_headers(message):
             if isinstance(raw_headers, bytes):
                 return decode_body_bytes(raw_headers)
             return raw_headers or ""
-        except Exception:
+        except Exception as e:
+            if log_callback:
+                log_callback(f"    [DEBUG] Ошибка чтения транспортных заголовков: {e}")
             return ""
     return ""
+
+
+def _replace_semicolons_outside_quotes(text):
+    """Заменяет ';' на ',' только за пределами двойных кавычек."""
+    out = []
+    in_quotes = False
+    for ch in text:
+        if ch == '"':
+            in_quotes = not in_quotes
+            out.append(ch)
+        elif ch == ';' and not in_quotes:
+            out.append(',')
+        else:
+            out.append(ch)
+    return ''.join(out)
 
 
 def _split_address_list(raw_str):
@@ -337,49 +439,87 @@ def _split_address_list(raw_str):
         return []
     cleaned = ' '.join(str(raw_str).replace('\r', ' ').replace('\n', ' ').split())
     decoded = unescape_html_entities(decode_mime_string(cleaned))
+
+    if '@' in decoded:
+        normalized_sep = _replace_semicolons_outside_quotes(decoded)
+        parsed = getaddresses([normalized_sep])
+        formatted = []
+        for name, addr in parsed:
+            name = name.strip(' "\'')
+            addr = addr.strip()
+            if name and addr and addr.lower() not in name.lower():
+                formatted.append(f"{name} <{addr}>")
+            elif addr:
+                formatted.append(addr)
+            elif name:
+                formatted.append(name)
+        if formatted:
+            return formatted
+
     parts = re.split(r'[,;]\s*(?=(?:[^"]*"[^"]*")*[^"]*$)', decoded)
     return [p.strip() for p in parts if p.strip()]
 
 
-def _extract_mapi_recipients_table(message):
+def _extract_mapi_recipients_table(message, log_callback=None):
     """
-    Читает MAPI-таблицу получателей (если сборка pypff предоставляет recipients / get_recipient).
+    Читает MAPI-таблицу получателей (поддерживает и итерируемые коллекции,
+    и неитерируемый C-контейнер pypff.recipients с методами number_of_recipients / get_recipient).
     Возвращает список строк вида 'Имя <email@domain.ru>' или 'email@domain.ru'.
     """
     results = []
     try:
-        recs = getattr(message, 'recipients', None)
-        if recs is None and hasattr(message, 'get_recipients'):
-            recs = message.get_recipients()
+        recs_container = getattr(message, 'recipients', None)
+        if recs_container is None and hasattr(message, 'get_recipients'):
+            try:
+                recs_container = message.get_recipients()
+            except Exception:
+                recs_container = None
 
-        if recs is None and hasattr(message, 'number_of_recipients') and hasattr(message, 'get_recipient'):
+        rec_items = []
+        if recs_container is not None:
+            # Перехватываем любое исключение от list() — pypff может бросить
+            # не только TypeError, но и RuntimeError/AttributeError на «сломанных» контейнерах.
+            try:
+                rec_items = list(recs_container)
+            except Exception:
+                try:
+                    if hasattr(recs_container, 'number_of_recipients') and hasattr(recs_container, 'get_recipient'):
+                        cnt = recs_container.number_of_recipients
+                        rec_items = [recs_container.get_recipient(i) for i in range(cnt)]
+                    else:
+                        cnt = len(recs_container)
+                        rec_items = [recs_container[i] for i in range(cnt)]
+                except Exception:
+                    rec_items = []
+
+        if not rec_items and hasattr(message, 'number_of_recipients') and hasattr(message, 'get_recipient'):
             try:
                 cnt = message.number_of_recipients
-                recs = [message.get_recipient(i) for i in range(cnt)]
+                rec_items = [message.get_recipient(i) for i in range(cnt)]
             except Exception:
-                recs = None
+                rec_items = []
 
-        if not recs:
+        if not rec_items:
             return results
 
-        for rec in list(recs):
+        for rec in rec_items:
             disp_name = ""
             smtp_addr = ""
             raw_email = ""
 
             for attr in ('name', 'display_name'):
-                val = getattr(rec, attr, None)
+                val = safe_to_str(getattr(rec, attr, None))
                 if val:
-                    disp_name = unescape_html_entities(decode_mime_string(str(val))).strip()
+                    disp_name = unescape_html_entities(decode_mime_string(val)).strip()
                     break
             for attr in ('email_address', 'smtp_address'):
-                val = getattr(rec, attr, None)
+                val = safe_to_str(getattr(rec, attr, None))
                 if val:
-                    smtp_addr = str(val).strip()
+                    smtp_addr = val
                     break
 
             tags = read_mapi_record_sets_tags(
-                rec, (MAPI_RECIPIENT_NAME_TAG, MAPI_RECIPIENT_SMTP_TAG, MAPI_RECIPIENT_EMAIL_TAG)
+                rec, (MAPI_RECIPIENT_NAME_TAG, MAPI_RECIPIENT_SMTP_TAG, MAPI_RECIPIENT_EMAIL_TAG), log_callback
             )
             if MAPI_RECIPIENT_NAME_TAG in tags and not disp_name:
                 disp_name = unescape_html_entities(decode_mime_string(tags[MAPI_RECIPIENT_NAME_TAG])).strip()
@@ -395,12 +535,13 @@ def _extract_mapi_recipients_table(message):
                 results.append(best_email)
             elif disp_name:
                 results.append(disp_name)
-    except Exception:
-        pass
+    except Exception as e:
+        if log_callback:
+            log_callback(f"    [DEBUG] Ошибка чтения MAPI-таблицы получателей: {e}")
     return results
 
 
-def extract_all_recipients(message, headers_lines=None):
+def extract_all_recipients(message, headers_lines=None, log_callback=None):
     """
     Собирает полный дедуплицированный список получателей письма из всех доступных источников:
     1) MAPI-таблица получателей (message.recipients / get_recipient)
@@ -410,14 +551,14 @@ def extract_all_recipients(message, headers_lines=None):
     4) Прямые атрибуты display_to / display_cc / display_bcc (если есть в сборке)
     """
     if headers_lines is None:
-        raw_headers = safe_get_transport_headers(message)
+        raw_headers = safe_get_transport_headers(message, log_callback)
         headers_lines = raw_headers.splitlines() if raw_headers else []
 
     raw_candidates = []
 
-    raw_candidates.extend(_extract_mapi_recipients_table(message))
+    raw_candidates.extend(_extract_mapi_recipients_table(message, log_callback))
 
-    msg_mapi_tags = read_mapi_record_sets_tags(message, MAPI_MSG_RECIPIENT_TAGS)
+    msg_mapi_tags = read_mapi_record_sets_tags(message, MAPI_MSG_RECIPIENT_TAGS, log_callback)
     for tag in MAPI_MSG_RECIPIENT_TAGS:
         if tag in msg_mapi_tags:
             raw_candidates.extend(_split_address_list(msg_mapi_tags[tag]))
@@ -431,14 +572,14 @@ def extract_all_recipients(message, headers_lines=None):
                     raw_candidates.extend(_split_address_list(v))
 
     for attr in ('display_to', 'display_cc', 'display_bcc'):
-        val = getattr(message, attr, None)
+        val = safe_to_str(getattr(message, attr, None))
         if val:
-            if isinstance(val, (bytes, bytearray)):
-                val = decode_mapi_bytes(val)
             raw_candidates.extend(_split_address_list(val))
 
+    # Умная дедупликация с обогащением: если сначала встретился голый email, а позже — 'Имя <email>',
+    # обновляем запись более полным вариантом и актуализируем индекс всех его адресов.
     deduped = []
-    seen_emails = set()
+    email_to_index = {}
     seen_strings = set()
 
     with_email = []
@@ -455,11 +596,28 @@ def extract_all_recipients(message, headers_lines=None):
     for item in with_email:
         emails = [e.lower() for e in EMAIL_REGEX.findall(item)]
         key_str = item.lower()
-        if any(e in seen_emails for e in emails) or key_str in seen_strings:
+        if key_str in seen_strings:
             continue
-        seen_emails.update(emails)
-        seen_strings.add(key_str)
+
+        existing_idx = None
+        for e in emails:
+            if e in email_to_index:
+                existing_idx = email_to_index[e]
+                break
+
+        if existing_idx is not None:
+            if len(item) > len(deduped[existing_idx]):
+                deduped[existing_idx] = item
+                seen_strings.add(key_str)
+                for e in emails:
+                    email_to_index[e] = existing_idx
+            continue
+
+        new_idx = len(deduped)
         deduped.append(item)
+        seen_strings.add(key_str)
+        for e in emails:
+            email_to_index[e] = new_idx
 
     existing_blob = ' '.join(deduped).lower()
     for item in without_email:
@@ -492,11 +650,11 @@ def normalize_domain(domain):
 
 
 def sanitize_filename(filename):
-    """Очищает строку для использования в имени файла."""
+    """Очищает строку для использования в имени файла (использует NFC нормализацию)."""
     if not filename:
         return "unnamed"
     filename = unescape_html_entities(str(filename))
-    filename = unicodedata.normalize('NFKD', filename)
+    filename = unicodedata.normalize('NFC', filename)
     filename = re.sub(r'[\\/*?:"<>|]', "", filename)
     filename = filename.replace('\n', ' ').replace('\r', ' ')
     filename = filename.strip('. ')
@@ -571,19 +729,19 @@ def get_relative_path(full_path, base_folder):
     return os.path.dirname(rel_path)
 
 
-def get_message_body(message, headers_lines=None):
+def get_message_body(message, headers_lines=None, log_callback=None):
     """Извлекает текст письма из различных форматов с корректным декодированием кириллицы и HTML-сущностей."""
 
     def normalize_newlines(text):
         if not text:
             return text
         text = unescape_html_entities(text)
-        text = re.sub(r'([\r\n]+ ?)+', '\n', text)
+        text = re.sub(r'(?:\r?\n)+\s*', '\n', text)
         text = '\n'.join(line.strip() for line in text.split('\n'))
         return text.strip()
 
     if headers_lines is None:
-        raw_headers = safe_get_transport_headers(message)
+        raw_headers = safe_get_transport_headers(message, log_callback)
         headers_lines = raw_headers.splitlines() if raw_headers else []
 
     hinted_charset = extract_charset_from_headers(headers_lines)
@@ -596,20 +754,24 @@ def get_message_body(message, headers_lines=None):
                     body = decode_body_bytes(body, hinted_charset=hinted_charset)
                 if str(body).strip():
                     return normalize_newlines(str(body))
-            except Exception:
-                pass
+            except Exception as e:
+                if log_callback:
+                    log_callback(f"    [DEBUG] Ошибка декодирования plain_text_body: {e}")
 
         rtf_body = getattr(message, 'rtf_body', None)
         if rtf_body:
             try:
                 if isinstance(rtf_body, (bytes, bytearray)):
-                    rtf_body = decode_body_bytes(rtf_body, hinted_charset='cp1251')
-                if str(rtf_body).strip():
-                    plain = rtf_to_text(str(rtf_body).strip())
+                    rtf_str = rtf_body.decode('latin1', errors='replace')
+                else:
+                    rtf_str = str(rtf_body)
+                if rtf_str.strip():
+                    plain = rtf_to_text(rtf_str.strip())
                     if plain.strip():
                         return normalize_newlines(plain)
-            except Exception:
-                pass
+            except Exception as e:
+                if log_callback:
+                    log_callback(f"    [DEBUG] Ошибка парсинга rtf_body: {e}")
 
         html_body = getattr(message, 'html_body', None)
         if html_body:
@@ -627,8 +789,9 @@ def get_message_body(message, headers_lines=None):
                 plain = soup.get_text(separator='\n')
                 if plain.strip():
                     return normalize_newlines(plain)
-            except Exception:
-                pass
+            except Exception as e:
+                if log_callback:
+                    log_callback(f"    [DEBUG] Ошибка парсинга html_body: {e}")
 
         if headers_lines:
             in_body = False
@@ -640,10 +803,23 @@ def get_message_body(message, headers_lines=None):
                     in_body = True
             if body_lines:
                 return normalize_newlines('\n'.join(body_lines))
-    except Exception:
-        pass
+    except Exception as e:
+        if log_callback:
+            log_callback(f"    [DEBUG] Ошибка извлечения тела письма: {e}")
 
     return "Тело письма отсутствует или не может быть извлечено"
+
+
+def _normalize_body_for_fingerprint(body):
+    """
+    Нормализует тело письма для отпечатка дедупликации.
+    Должно совпадать при записи (compute_message_fingerprint) и при перечитывании
+    сохранённых файлов (load_existing_fingerprints) — иначе legacy-файлы
+    не будут распознаны как дубликаты.
+    """
+    if not body:
+        return ""
+    return ' '.join(body.lower().split())[:2000]
 
 
 def compute_message_fingerprint(headers_lines, sender_display, subject, sent, received, body):
@@ -662,7 +838,7 @@ def compute_message_fingerprint(headers_lines, sender_display, subject, sent, re
     dt_str = format_datetime_gmt3(sent or received)
     norm_sender = ' '.join((sender_display or '').lower().split())
     norm_subject = ' '.join((subject or '').lower().split())
-    norm_body = ' '.join((body or '').lower().split())[:2000]
+    norm_body = _normalize_body_for_fingerprint(body)
     payload = f"{norm_sender}|{norm_subject}|{dt_str}|{norm_body}"
     digest = hashlib.sha256(payload.encode('utf-8', errors='replace')).hexdigest()
     return f"hash:{digest}"
@@ -672,6 +848,10 @@ def load_existing_fingerprints(output_base, log_callback):
     """
     Сканирует папку вывода и собирает отпечатки уже выгруженных писем (.txt),
     чтобы при повторном запуске не создавать дубликаты.
+
+    Для файлов с полем ОТПЕЧАТОК в метаданных — читаем его сразу и прерываем чтение.
+    Для legacy-файлов (без поля ОТПЕЧАТОК) — читаем тело полностью и восстанавливаем хэш
+    через _normalize_body_for_fingerprint, чтобы гарантированно совпасть с записанным.
     """
     existing = set()
     if not output_base or not os.path.isdir(output_base):
@@ -685,11 +865,12 @@ def load_existing_fingerprints(output_base, log_callback):
             fpath = os.path.join(root, fname)
             scanned_files += 1
             try:
-                with open(fpath, 'r', encoding='utf-8', errors='replace') as f:
+                with open(fpath, 'r', encoding='utf-8-sig', errors='replace') as f:
                     meta = {}
                     body_lines = []
                     in_body = False
                     sep_count = 0
+                    found_fp = False
                     for line in f:
                         stripped = line.rstrip('\r\n')
                         if stripped == "=" * 80:
@@ -697,20 +878,26 @@ def load_existing_fingerprints(output_base, log_callback):
                             in_body = (sep_count == 1)
                             continue
                         if in_body:
-                            if len(body_lines) < 40:
-                                body_lines.append(stripped)
-                        elif ':' in stripped:
+                            body_lines.append(stripped)
+                        elif sep_count == 0 and ':' in stripped:
                             k, v = stripped.split(':', 1)
-                            meta[k.strip()] = v.strip()
+                            k = k.strip()
+                            v = v.strip()
+                            meta[k] = v
+                            if k == 'ОТПЕЧАТОК' and v:
+                                existing.add(v)
+                                found_fp = True
+                                break
 
-                    if meta.get('ОТПЕЧАТОК'):
-                        existing.add(meta['ОТПЕЧАТОК'])
-                    elif 'ОТПРАВИТЕЛЬ' in meta and 'ТЕМА' in meta:
+                    if found_fp:
+                        continue
+
+                    if 'ОТПРАВИТЕЛЬ' in meta and 'ТЕМА' in meta:
                         dt_str = meta.get('ОТПРАВЛЕНО') if meta.get('ОТПРАВЛЕНО') != 'Неизвестно' else meta.get(
                             'ПОЛУЧЕНО', 'Неизвестно')
                         norm_sender = ' '.join(meta.get('ОТПРАВИТЕЛЬ', '').lower().split())
                         norm_subject = ' '.join(meta.get('ТЕМА', '').lower().split())
-                        norm_body = ' '.join(' '.join(body_lines).lower().split())[:2000]
+                        norm_body = _normalize_body_for_fingerprint('\n'.join(body_lines))
                         payload = f"{norm_sender}|{norm_subject}|{dt_str}|{norm_body}"
                         digest = hashlib.sha256(payload.encode('utf-8', errors='replace')).hexdigest()
                         existing.add(f"hash:{digest}")
@@ -729,7 +916,8 @@ def get_folder_path(message):
         folder = message.parent_folder
         path = []
         while folder:
-            path.append(getattr(folder, 'name', 'Unknown') or 'Root')
+            fname = safe_to_str(getattr(folder, 'name', None)) or 'Root'
+            path.append(fname)
             folder = getattr(folder, 'parent_folder', None)
         return " > ".join(reversed(path))
     except Exception:
@@ -770,12 +958,19 @@ def detect_attachment_type(data):
     return 'bin'
 
 
-def get_attachment_original_name(attachment):
+def get_attachment_original_name(attachment, log_callback=None):
     """
-    Извлекает оригинальное имя вложения:
-    1) Стандартные атрибуты/методы pypff (.name / .get_name()).
-    2) Прямое чтение MAPI-тегов (0x3707, 0x3704, 0x3001) из attachment.record_sets.
+    Извлекает оригинальное имя вложения строго по приоритету:
+    1) MAPI-теги из attachment.record_sets: 0x3707 (PR_ATTACH_LONG_FILENAME), 0x3704 (PR_ATTACH_FILENAME), 0x3001.
+    2) Резервные атрибуты/методы pypff (.name / .get_name()).
     """
+    found_tags = read_mapi_record_sets_tags(attachment, MAPI_ATTACH_NAME_TAGS, log_callback)
+    for tag in MAPI_ATTACH_NAME_TAGS:
+        if tag in found_tags:
+            cleaned = decode_mime_string(found_tags[tag]).strip()
+            if cleaned:
+                return sanitize_filename(cleaned)
+
     name = getattr(attachment, 'name', None)
     if not name and hasattr(attachment, 'get_name'):
         try:
@@ -783,17 +978,11 @@ def get_attachment_original_name(attachment):
         except Exception:
             name = None
 
-    if name:
-        decoded = decode_mime_string(str(name)).strip()
+    name_str = safe_to_str(name)
+    if name_str:
+        decoded = decode_mime_string(name_str).strip()
         if decoded:
             return sanitize_filename(decoded)
-
-    found_tags = read_mapi_record_sets_tags(attachment, MAPI_ATTACH_NAME_TAGS)
-    for tag in MAPI_ATTACH_NAME_TAGS:
-        if tag in found_tags:
-            cleaned = decode_mime_string(found_tags[tag]).strip()
-            if cleaned:
-                return sanitize_filename(cleaned)
 
     return None
 
@@ -837,7 +1026,7 @@ def save_attachments(message, attachments_dir, log_callback):
                 if not data:
                     continue
 
-                orig_name = get_attachment_original_name(att)
+                orig_name = get_attachment_original_name(att, log_callback)
                 if orig_name:
                     base_part, ext_part = os.path.splitext(orig_name)
                     if not ext_part:
@@ -869,26 +1058,26 @@ def save_attachments(message, attachments_dir, log_callback):
         return saved_names
 
 
-def extract_message_metadata(message):
+def extract_message_metadata(message, log_callback=None):
     """Извлекает основные заголовки, получателей (MAPI record_sets + SMTP), даты и формирует поля письма."""
-    headers = safe_get_transport_headers(message)
+    headers = safe_get_transport_headers(message, log_callback)
     headers_lines = headers.splitlines() if headers else []
 
     from_vals = get_header_value(headers_lines, 'From')
     sender_header = from_vals[0] if any(from_vals) else ""
-    sender_name = str(getattr(message, 'sender_name', None) or "").strip()
-    sender_email = str(getattr(message, 'sender_email_address', None) or "").strip()
+    sender_name = safe_to_str(getattr(message, 'sender_name', None))
+    sender_email = safe_to_str(getattr(message, 'sender_email_address', None))
 
-    if not sender_header and (not sender_name or not sender_email):
-        s_tags = read_mapi_record_sets_tags(
-            message, (MAPI_MSG_SENDER_NAME, MAPI_MSG_SENDER_EMAIL, MAPI_MSG_SENT_REP_NAME, MAPI_MSG_SENT_REP_EMAIL)
-        )
-        if not sender_name:
-            sender_name = s_tags.get(MAPI_MSG_SENDER_NAME) or s_tags.get(MAPI_MSG_SENT_REP_NAME) or ""
-        if not sender_email:
-            raw_se = s_tags.get(MAPI_MSG_SENDER_EMAIL) or s_tags.get(MAPI_MSG_SENT_REP_EMAIL) or ""
-            if '@' in raw_se:
-                sender_email = raw_se
+    s_tags = read_mapi_record_sets_tags(
+        message, (MAPI_MSG_SENDER_NAME, MAPI_MSG_SENDER_EMAIL, MAPI_MSG_SENT_REP_NAME, MAPI_MSG_SENT_REP_EMAIL),
+        log_callback
+    )
+    if not sender_name:
+        sender_name = s_tags.get(MAPI_MSG_SENDER_NAME) or s_tags.get(MAPI_MSG_SENT_REP_NAME) or ""
+    if not sender_email:
+        raw_se = s_tags.get(MAPI_MSG_SENDER_EMAIL) or s_tags.get(MAPI_MSG_SENT_REP_EMAIL) or ""
+        if '@' in raw_se:
+            sender_email = raw_se
 
     if sender_header and sender_name and sender_name.lower() not in sender_header.lower():
         sender_display = f"{sender_name} ({sender_header})"
@@ -901,13 +1090,13 @@ def extract_message_metadata(message):
 
     sender_display = unescape_html_entities(sender_display)
 
-    subject = str(getattr(message, 'subject', None) or "").strip()
+    subject = safe_to_str(getattr(message, 'subject', None))
     if not subject:
         subj_vals = get_header_value(headers_lines, 'Subject')
         subject = subj_vals[0] if any(subj_vals) else "Без_темы"
     subject = unescape_html_entities(subject)
 
-    all_recipients = extract_all_recipients(message, headers_lines)
+    all_recipients = extract_all_recipients(message, headers_lines, log_callback)
     recipients_str = ', '.join(all_recipients) if all_recipients else 'Не указаны'
 
     received = convert_to_gmt3(getattr(message, 'delivery_time', None))
@@ -917,6 +1106,7 @@ def extract_message_metadata(message):
         'headers_lines': headers_lines,
         'sender_display': sender_display,
         'sender_for_file': unescape_html_entities(sender_name) or sender_display,
+        'sender_tags_values': list(s_tags.values()),
         'subject': subject,
         'recipients_list': all_recipients,
         'recipients_str': recipients_str,
@@ -928,7 +1118,7 @@ def extract_message_metadata(message):
 def save_message_as_txt(message, output_dir, msg_num, pst_name, pst_rel_path,
                         matched_label, matched_items, meta, body, fingerprint, log_callback):
     """
-    Сохраняет письмо в текстовый файл с метаданными и вложениями.
+    Сохраняет письмо в текстовый файл (UTF-8 с BOM для корректного открытия в Windows) с метаданными и вложениями.
     Возвращает словарь с метаданными письма для включения в сводный отчёт.
     """
     try:
@@ -1002,7 +1192,7 @@ def save_message_as_txt(message, output_dir, msg_num, pst_name, pst_rel_path,
             txt_path = os.path.join(output_dir, txt_filename)
             counter += 1
 
-        with open(txt_path, 'w', encoding='utf-8', errors='replace') as f:
+        with open(txt_path, 'w', encoding='utf-8-sig', errors='replace') as f:
             f.write('\n'.join(content_lines))
 
         log_callback(f"    [+] Сохранено письмо #{msg_num}: {txt_filename}")
@@ -1019,7 +1209,6 @@ def save_message_as_txt(message, output_dir, msg_num, pst_name, pst_rel_path,
             'received_dt': received_naive,
             'sent_str': format_datetime_gmt3(sent),
             'received_str': format_datetime_gmt3(received),
-            'sort_dt': (received or sent or datetime.min.replace(tzinfo=GMT3)).isoformat(),
             'sender': sender_display,
             'recipients': recipients_str,
             'subject': subject,
@@ -1390,29 +1579,27 @@ class SearchThread(threading.Thread):
                 nonlocal completed_counter
                 if self.stop_event.is_set():
                     return
+                cur_found = 0
+                cur_dups = 0
                 try:
-                    if mode == 'standard':
-                        found_in_pst, dups_in_pst = self._process_single_pst_standard(pst_path, output_base,
-                                                                                      base_folder)
-                    elif mode == 'domains':
-                        found_in_pst, dups_in_pst = self._process_single_pst_domains(pst_path, output_base, base_folder)
-                    elif mode == 'phrases':
-                        found_in_pst, dups_in_pst = self._process_single_pst_phrases(pst_path, output_base, base_folder)
-                    else:
-                        found_in_pst, dups_in_pst = 0, 0
-
+                    found_in_pst, dups_in_pst = self._process_single_pst(pst_path, output_base, base_folder, mode)
                     with self.stats_lock:
                         self.total_found_messages += found_in_pst
                         self.total_skipped_duplicates += dups_in_pst
+                        cur_found = self.total_found_messages
+                        cur_dups = self.total_skipped_duplicates
                 except Exception as e:
                     self.log(f"[!] Ошибка при обработке {pst_path}: {e}")
+                    with self.stats_lock:
+                        cur_found = self.total_found_messages
+                        cur_dups = self.total_skipped_duplicates
                 finally:
                     with counter_lock:
                         completed_counter += 1
                         self.log(f"[+] Обработано файлов: {completed_counter}/{total_files}")
                         self.update_status(
                             f"Обработка: {completed_counter} / {total_files} файлов "
-                            f"(сохранено: {self.total_found_messages}, дублей: {self.total_skipped_duplicates})"
+                            f"(сохранено: {cur_found}, дублей: {cur_dups})"
                         )
 
             max_workers = min(total_files, 4)
@@ -1425,7 +1612,10 @@ class SearchThread(threading.Thread):
                     if self.stop_event.is_set():
                         for f in futures:
                             f.cancel()
-                        executor.shutdown(wait=False, cancel_futures=True)
+                        try:
+                            executor.shutdown(wait=False, cancel_futures=True)
+                        except TypeError:
+                            executor.shutdown(wait=False)
                         self.log("[СТОП] Обработка прервана пользователем")
                         break
                     try:
@@ -1439,21 +1629,24 @@ class SearchThread(threading.Thread):
                     output_base, self.report_records, self.pst_stats, mode, self.log
                 )
 
+            with self.stats_lock:
+                final_found = self.total_found_messages
+                final_dups = self.total_skipped_duplicates
+
             self.log(
-                f"[ПОИСК ЗАВЕРШЁН] Сохранено уникальных писем: {self.total_found_messages}, "
-                f"пропущено дубликатов: {self.total_skipped_duplicates}"
+                f"[ПОИСК ЗАВЕРШЁН] Сохранено уникальных писем: {final_found}, "
+                f"пропущено дубликатов: {final_dups}"
             )
             if self.stop_event.is_set():
                 self.update_status(
-                    f"Остановлено. Сохранено: {self.total_found_messages}, дублей: {self.total_skipped_duplicates}"
+                    f"Остановлено. Сохранено: {final_found}, дублей: {final_dups}"
                 )
             else:
                 self.update_status(
-                    f"Готово! Файлов: {total_files}, сохранено: {self.total_found_messages}, "
-                    f"дублей: {self.total_skipped_duplicates}"
+                    f"Готово! Файлов: {total_files}, сохранено: {final_found}, "
+                    f"дублей: {final_dups}"
                 )
-                self.log_queue.put(
-                    ("FINISHED", (self.total_found_messages, self.total_skipped_duplicates, report_path)))
+                self.log_queue.put(("FINISHED", (final_found, final_dups, report_path)))
 
         except Exception as e:
             self.log(f"[КРИТИЧЕСКАЯ ОШИБКА] {e}")
@@ -1461,10 +1654,15 @@ class SearchThread(threading.Thread):
 
     def _open_pst_safely(self, pst_path):
         """Потокобезопасное открытие PST-файла."""
-        with PYPFF_OPEN_LOCK:
+        with PYPFF_LOCK:
             pst = pypff.file()
             pst.open(pst_path)
             return pst
+
+    def _close_pst_safely(self, pst):
+        """Потокобезопасное закрытие PST-файла."""
+        with PYPFF_LOCK:
+            pst.close()
 
     def _record_result(self, record):
         if record:
@@ -1483,146 +1681,29 @@ class SearchThread(threading.Thread):
                 'status': status
             })
 
-    def _extract_all_domains_from_message(self, message, target_domains_set):
+    def _extract_domains_from_meta(self, meta, target_domains_set):
         """
-        Извлекает все домены из отправителя (MAPI + заголовки From/Reply-To/Sender/Return-Path)
-        и всех получателей (MAPI record_sets + recipients + To/Cc/Bcc/Delivered-To/X-Original-To).
-        Возвращает список совпавших доменов.
+        Извлекает все домены из уже собранных метаданных письма (отправитель + все получатели),
+        не дублируя парсинг MAPI-таблиц и заголовков.
         """
-        try:
-            message_domains = set()
+        message_domains = set()
+        message_domains.update(extract_domains_from_text(meta['sender_display']))
+        for val in meta.get('sender_tags_values', ()):
+            message_domains.update(extract_domains_from_text(val))
 
-            sender_name = getattr(message, 'sender_name', None)
-            if sender_name:
-                message_domains.update(extract_domains_from_text(sender_name))
+        if meta['headers_lines']:
+            for header_name in (
+                    'From', 'Sender', 'Reply-To', 'Return-Path',
+                    'To', 'Cc', 'Bcc', 'Delivered-To', 'X-Original-To', 'Envelope-To', 'X-Envelope-To'
+            ):
+                vals = get_header_value(meta['headers_lines'], header_name)
+                for val in vals:
+                    message_domains.update(extract_domains_from_text(val))
 
-            sender_email = getattr(message, 'sender_email_address', None)
-            if sender_email:
-                message_domains.update(extract_domains_from_text(sender_email))
+        for recipient_entry in meta['recipients_list']:
+            message_domains.update(extract_domains_from_text(recipient_entry))
 
-            s_tags = read_mapi_record_sets_tags(
-                message, (MAPI_MSG_SENDER_NAME, MAPI_MSG_SENDER_EMAIL, MAPI_MSG_SENT_REP_NAME, MAPI_MSG_SENT_REP_EMAIL)
-            )
-            for val in s_tags.values():
-                message_domains.update(extract_domains_from_text(val))
-
-            headers = safe_get_transport_headers(message)
-            headers_lines = headers.splitlines() if headers else []
-            if headers_lines:
-                for header_name in (
-                        'From', 'Sender', 'Reply-To', 'Return-Path',
-                        'To', 'Cc', 'Bcc', 'Delivered-To', 'X-Original-To', 'Envelope-To', 'X-Envelope-To'
-                ):
-                    vals = get_header_value(headers_lines, header_name)
-                    for val in vals:
-                        message_domains.update(extract_domains_from_text(val))
-
-            for recipient_entry in extract_all_recipients(message, headers_lines):
-                message_domains.update(extract_domains_from_text(recipient_entry))
-
-            return sorted(message_domains.intersection(target_domains_set))
-        except Exception as e:
-            self.log(f"    [!] Ошибка при извлечении доменов из письма: {e}")
-            return []
-
-    # ------------------------------------------------------------------
-    # Стандартный режим
-    # ------------------------------------------------------------------
-    def _process_single_pst_standard(self, pst_path, output_base, base_folder):
-        """Обработка одного PST в стандартном режиме."""
-        pst_path = normalize_path(pst_path)
-        pst_name = os.path.basename(pst_path)
-        rel_path = get_relative_path(pst_path, base_folder)
-
-        if not os.path.exists(pst_path) or os.path.getsize(pst_path) == 0:
-            self.log(f"[!] Файл не существует или пуст: {pst_path}")
-            self._record_pst_stat(pst_name, rel_path, 0, 0, 0, 0, "Пропущен (пустой/нет доступа)")
-            return 0, 0
-
-        out_dir = normalize_path(os.path.join(output_base, rel_path, os.path.splitext(pst_name)[0]))
-
-        self.log(f"\n=== Обработка PST: {pst_path} ===")
-        filters = self.params.get('filters', {})
-
-        try:
-            pst = self._open_pst_safely(pst_path)
-        except Exception as e:
-            self.log(f"[!] Не удалось открыть PST: {e}")
-            self._record_pst_stat(pst_name, rel_path, 0, 0, 0, 0, f"Ошибка открытия: {e}")
-            return 0, 0
-
-        total = 0
-        found = 0
-        skipped_dups = 0
-        saved_atts_total = 0
-        status = "Завершено"
-        try:
-            root = pst.get_root_folder()
-            folder_created = False
-
-            def walk_folder(folder, counter):
-                nonlocal total, found, skipped_dups, saved_atts_total, folder_created
-                if self.stop_event.is_set():
-                    return counter
-                for msg in folder.sub_messages:
-                    if self.stop_event.is_set():
-                        return counter
-                    total += 1
-                    counter += 1
-                    if self.verbose and total % 500 == 0:
-                        self.log(f"    [{pst_name}] {total} сообщений обработано...")
-
-                    meta = extract_message_metadata(msg)
-                    body = get_message_body(msg, meta['headers_lines'])
-
-                    matched_criteria = self._matches_standard_criteria(
-                        meta['sender_display'], meta['subject'], body,
-                        meta['received'], meta['sent'], filters
-                    )
-                    if matched_criteria is None:
-                        continue
-
-                    fingerprint = compute_message_fingerprint(
-                        meta['headers_lines'], meta['sender_display'], meta['subject'],
-                        meta['sent'], meta['received'], body
-                    )
-                    if not self.try_claim_fingerprint(fingerprint):
-                        skipped_dups += 1
-                        if self.verbose:
-                            self.log(f"    [=] Пропущен дубликат #{counter} в {pst_name}: {meta['subject']}")
-                        continue
-
-                    if not folder_created:
-                        os.makedirs(out_dir, exist_ok=True)
-                        folder_created = True
-                        self.log(f"    Создана выходная папка: {out_dir}")
-
-                    found += 1
-                    rec = save_message_as_txt(
-                        msg, out_dir, counter, pst_name, rel_path,
-                        "ФИЛЬТРЫ", matched_criteria, meta, body, fingerprint, self.log
-                    )
-                    if rec:
-                        saved_atts_total += rec['attachments_count']
-                        self._record_result(rec)
-
-                for sub in folder.sub_folders:
-                    if self.stop_event.is_set():
-                        return counter
-                    counter = walk_folder(sub, counter)
-                return counter
-
-            walk_folder(root, 0)
-            if self.stop_event.is_set():
-                status = "Прервано пользователем"
-            self.log(f"[+] {pst_name}: всего: {total}, сохранено: {found}, дублей: {skipped_dups}")
-        except Exception as e:
-            status = f"Ошибка: {e}"
-            self.log(f"[!] Ошибка при обработке PST {pst_name}: {e}")
-        finally:
-            pst.close()
-            self._record_pst_stat(pst_name, rel_path, total, found, skipped_dups, saved_atts_total, status)
-        return found, skipped_dups
+        return sorted(message_domains.intersection(target_domains_set))
 
     def _matches_standard_criteria(self, sender, subject, body, received, sent, filters):
         """Проверка стандартных фильтров. Возвращает список сработавших условий или None."""
@@ -1645,15 +1726,19 @@ class SearchThread(threading.Thread):
         if filters.get('received_after'):
             if not received or received < convert_to_gmt3(filters['received_after']):
                 return None
+            matched.append(f"Получено после: {filters['received_after'].strftime('%Y-%m-%d %H:%M')}")
         if filters.get('received_before'):
             if not received or received > convert_to_gmt3(filters['received_before']):
                 return None
+            matched.append(f"Получено до: {filters['received_before'].strftime('%Y-%m-%d %H:%M')}")
         if filters.get('sent_after'):
             if not sent or sent < convert_to_gmt3(filters['sent_after']):
                 return None
+            matched.append(f"Отправлено после: {filters['sent_after'].strftime('%Y-%m-%d %H:%M')}")
         if filters.get('sent_before'):
             if not sent or sent > convert_to_gmt3(filters['sent_before']):
                 return None
+            matched.append(f"Отправлено до: {filters['sent_before'].strftime('%Y-%m-%d %H:%M')}")
 
         def check_time_in_range(dt, time_range):
             if not dt:
@@ -1669,135 +1754,46 @@ class SearchThread(threading.Thread):
         if filters.get('received_time_range'):
             if not check_time_in_range(received, filters['received_time_range']):
                 return None
+            matched.append(f"Часы получения: {filters['received_time_range'][0]}-{filters['received_time_range'][1]}")
         if filters.get('sent_time_range'):
             if not check_time_in_range(sent, filters['sent_time_range']):
                 return None
+            matched.append(f"Часы отправки: {filters['sent_time_range'][0]}-{filters['sent_time_range'][1]}")
 
-        return matched if matched else ["Фильтр по дате/времени"]
+        return matched if matched else ["Без фильтров (все письма)"]
 
-    # ------------------------------------------------------------------
-    # Режим поиска по доменам
-    # ------------------------------------------------------------------
-    def _process_single_pst_domains(self, pst_path, output_base, base_folder):
-        """Обработка одного PST в режиме доменов."""
+    def _process_single_pst(self, pst_path, output_base, base_folder, mode):
+        """Универсальный обработчик одного PST-архива для всех режимов поиска."""
         pst_path = normalize_path(pst_path)
         pst_name = os.path.basename(pst_path)
         rel_path = get_relative_path(pst_path, base_folder)
 
-        if not os.path.exists(pst_path) or os.path.getsize(pst_path) == 0:
-            self.log(f"[!] Файл не существует или пуст: {pst_path}")
-            self._record_pst_stat(pst_name, rel_path, 0, 0, 0, 0, "Пропущен (пустой/нет доступа)")
+        try:
+            if not os.path.exists(pst_path) or os.path.getsize(pst_path) == 0:
+                self.log(f"[!] Файл не существует или пуст: {pst_path}")
+                self._record_pst_stat(pst_name, rel_path, 0, 0, 0, 0, "Пропущен (пустой/нет доступа)")
+                return 0, 0
+        except OSError as e:
+            self.log(f"[!] Ошибка доступа к файлу {pst_path}: {e}")
+            self._record_pst_stat(pst_name, rel_path, 0, 0, 0, 0, f"Ошибка доступа: {e}")
             return 0, 0
 
         out_dir = normalize_path(os.path.join(output_base, rel_path, os.path.splitext(pst_name)[0]))
-
         self.log(f"\n=== Обработка PST: {pst_path} ===")
+
+        filters = self.params.get('filters', {})
         target_domains_set = set(self.params.get('domains', []))
-        date_range = self.params.get('date_range')
-
-        try:
-            pst = self._open_pst_safely(pst_path)
-        except Exception as e:
-            self.log(f"[!] Не удалось открыть PST: {e}")
-            self._record_pst_stat(pst_name, rel_path, 0, 0, 0, 0, f"Ошибка открытия: {e}")
-            return 0, 0
-
-        total = 0
-        found = 0
-        skipped_dups = 0
-        saved_atts_total = 0
-        status = "Завершено"
-        try:
-            root = pst.get_root_folder()
-            folder_created = False
-
-            def walk_folder(folder, counter):
-                nonlocal total, found, skipped_dups, saved_atts_total, folder_created
-                if self.stop_event.is_set():
-                    return counter
-                for msg in folder.sub_messages:
-                    if self.stop_event.is_set():
-                        return counter
-                    total += 1
-                    counter += 1
-                    if self.verbose and total % 500 == 0:
-                        self.log(f"    [{pst_name}] {total} сообщений обработано...")
-
-                    found_domains = self._extract_all_domains_from_message(msg, target_domains_set)
-                    if not found_domains:
-                        continue
-
-                    if date_range:
-                        sent = convert_to_gmt3(getattr(msg, 'client_submit_time', None))
-                        received = convert_to_gmt3(getattr(msg, 'delivery_time', None))
-                        if not check_date_in_range(sent, received, date_range):
-                            continue
-
-                    meta = extract_message_metadata(msg)
-                    body = get_message_body(msg, meta['headers_lines'])
-
-                    fingerprint = compute_message_fingerprint(
-                        meta['headers_lines'], meta['sender_display'], meta['subject'],
-                        meta['sent'], meta['received'], body
-                    )
-                    if not self.try_claim_fingerprint(fingerprint):
-                        skipped_dups += 1
-                        if self.verbose:
-                            self.log(f"    [=] Пропущен дубликат #{counter} в {pst_name}: {meta['subject']}")
-                        continue
-
-                    if not folder_created:
-                        os.makedirs(out_dir, exist_ok=True)
-                        folder_created = True
-                        self.log(f"    Создана выходная папка: {out_dir}")
-
-                    found += 1
-                    rec = save_message_as_txt(
-                        msg, out_dir, counter, pst_name, rel_path,
-                        "НАЙДЕННЫЕ ДОМЕНЫ", found_domains, meta, body, fingerprint, self.log
-                    )
-                    if rec:
-                        saved_atts_total += rec['attachments_count']
-                        self._record_result(rec)
-
-                for sub in folder.sub_folders:
-                    if self.stop_event.is_set():
-                        return counter
-                    counter = walk_folder(sub, counter)
-                return counter
-
-            walk_folder(root, 0)
-            if self.stop_event.is_set():
-                status = "Прервано пользователем"
-            self.log(f"[+] {pst_name}: всего: {total}, сохранено: {found}, дублей: {skipped_dups}")
-        except Exception as e:
-            status = f"Ошибка: {e}"
-            self.log(f"[!] Ошибка при обработке PST {pst_name}: {e}")
-        finally:
-            pst.close()
-            self._record_pst_stat(pst_name, rel_path, total, found, skipped_dups, saved_atts_total, status)
-        return found, skipped_dups
-
-    # ------------------------------------------------------------------
-    # Режим поиска по фразам
-    # ------------------------------------------------------------------
-    def _process_single_pst_phrases(self, pst_path, output_base, base_folder):
-        """Обработка одного PST в режиме фраз."""
-        pst_path = normalize_path(pst_path)
-        pst_name = os.path.basename(pst_path)
-        rel_path = get_relative_path(pst_path, base_folder)
-
-        if not os.path.exists(pst_path) or os.path.getsize(pst_path) == 0:
-            self.log(f"[!] Файл не существует или пуст: {pst_path}")
-            self._record_pst_stat(pst_name, rel_path, 0, 0, 0, 0, "Пропущен (пустой/нет доступа)")
-            return 0, 0
-
-        out_dir = normalize_path(os.path.join(output_base, rel_path, os.path.splitext(pst_name)[0]))
-
-        self.log(f"\n=== Обработка PST: {pst_path} ===")
         phrases = self.params.get('phrases', [])
         date_range = self.params.get('date_range')
 
+        mode_labels = {
+            'standard': 'ФИЛЬТРЫ',
+            'domains': 'НАЙДЕННЫЕ ДОМЕНЫ',
+            'phrases': 'НАЙДЕННЫЕ ФРАЗЫ',
+        }
+        matched_label = mode_labels.get(mode, 'КРИТЕРИЙ')
+        debug_logger = self.log if self.verbose else None
+
         try:
             pst = self._open_pst_safely(pst_path)
         except Exception as e:
@@ -1826,17 +1822,37 @@ class SearchThread(threading.Thread):
                     if self.verbose and total % 500 == 0:
                         self.log(f"    [{pst_name}] {total} сообщений обработано...")
 
-                    meta = extract_message_metadata(msg)
-                    body = get_message_body(msg, meta['headers_lines'])
+                    meta = extract_message_metadata(msg, debug_logger)
+                    body = None
+                    matched_items = None
 
-                    combined = f"{meta['sender_display']} {meta['subject']} {meta['recipients_str']} {body}".lower()
-                    matched_phrases = [phrase for phrase in phrases if phrase in combined]
-                    if not matched_phrases:
-                        continue
-
-                    if date_range:
-                        if not check_date_in_range(meta['sent'], meta['received'], date_range):
+                    if mode == 'standard':
+                        body = get_message_body(msg, meta['headers_lines'], debug_logger)
+                        matched_items = self._matches_standard_criteria(
+                            meta['sender_display'], meta['subject'], body,
+                            meta['received'], meta['sent'], filters
+                        )
+                        if matched_items is None:
                             continue
+
+                    elif mode == 'domains':
+                        found_domains = self._extract_domains_from_meta(meta, target_domains_set)
+                        if not found_domains:
+                            continue
+                        if date_range and not check_date_in_range(meta['sent'], meta['received'], date_range):
+                            continue
+                        matched_items = found_domains
+                        body = get_message_body(msg, meta['headers_lines'], debug_logger)
+
+                    elif mode == 'phrases':
+                        if date_range and not check_date_in_range(meta['sent'], meta['received'], date_range):
+                            continue
+                        body = get_message_body(msg, meta['headers_lines'], debug_logger)
+                        combined = f"{meta['sender_display']} {meta['subject']} {meta['recipients_str']} {body}".lower()
+                        matched_phrases = [phrase for phrase in phrases if phrase in combined]
+                        if not matched_phrases:
+                            continue
+                        matched_items = matched_phrases
 
                     fingerprint = compute_message_fingerprint(
                         meta['headers_lines'], meta['sender_display'], meta['subject'],
@@ -1856,7 +1872,7 @@ class SearchThread(threading.Thread):
                     found += 1
                     rec = save_message_as_txt(
                         msg, out_dir, counter, pst_name, rel_path,
-                        "НАЙДЕННЫЕ ФРАЗЫ", matched_phrases, meta, body, fingerprint, self.log
+                        matched_label, matched_items, meta, body, fingerprint, self.log
                     )
                     if rec:
                         saved_atts_total += rec['attachments_count']
@@ -1876,7 +1892,7 @@ class SearchThread(threading.Thread):
             status = f"Ошибка: {e}"
             self.log(f"[!] Ошибка при обработке PST {pst_name}: {e}")
         finally:
-            pst.close()
+            self._close_pst_safely(pst)
             self._record_pst_stat(pst_name, rel_path, total, found, skipped_dups, saved_atts_total, status)
         return found, skipped_dups
 
@@ -1912,7 +1928,8 @@ class PSTSearchApp(Tk):
         self.received_time_var = StringVar()
         self.domains_file_var = StringVar()
         self.phrases_file_var = StringVar()
-        self.date_range_var = StringVar()
+        self.domains_date_range_var = StringVar()
+        self.phrases_date_range_var = StringVar()
         self.verbose_var = BooleanVar(value=False)
         self.deduplicate_var = BooleanVar(value=True)
         self.status_var = StringVar(value="Готов к работе")
@@ -1937,7 +1954,9 @@ class PSTSearchApp(Tk):
 
     def get_config_path(self):
         if getattr(sys, 'frozen', False):
-            config_dir = os.path.dirname(sys.executable)
+            base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
+            config_dir = os.path.join(base_dir, "PST_Search_Tool")
+            os.makedirs(config_dir, exist_ok=True)
         else:
             config_dir = os.path.dirname(os.path.abspath(__file__))
         return os.path.join(config_dir, "pst_search_config.json")
@@ -1964,8 +1983,9 @@ class PSTSearchApp(Tk):
 
         ttk.Button(control_frame, text="Загрузить настройки", command=self.load_config).grid(row=0, column=0, padx=2)
         ttk.Button(control_frame, text="Сохранить настройки", command=self.save_config).grid(row=0, column=1, padx=2)
-        ttk.Checkbutton(control_frame, text="Пропускать дубликаты", variable=self.deduplicate_var).grid(row=0, column=2,
-                                                                                                        padx=5)
+        ttk.Checkbutton(control_frame, text="Пропускать дубликаты", variable=self.deduplicate_var).grid(
+            row=0, column=2, padx=5
+        )
         ttk.Checkbutton(control_frame, text="Подробный лог", variable=self.verbose_var).grid(row=0, column=3, padx=5)
         ttk.Button(control_frame, text="Запуск", command=self.start_search).grid(row=0, column=4, padx=2)
         ttk.Button(control_frame, text="Стоп", command=self.stop_search).grid(row=0, column=5, padx=2)
@@ -1989,8 +2009,9 @@ class PSTSearchApp(Tk):
         source_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.source_var))
         btn_frame = ttk.Frame(frame)
         btn_frame.grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
-        ttk.Button(btn_frame, text="Файл",
-                   command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])).pack(side=LEFT, padx=1)
+        ttk.Button(
+            btn_frame, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
+        ).pack(side=LEFT, padx=1)
         ttk.Button(btn_frame, text="Папка", command=lambda: self.browse_folder(self.source_var)).pack(side=LEFT, padx=1)
         row += 1
 
@@ -1998,18 +2019,14 @@ class PSTSearchApp(Tk):
         out_entry = ttk.Entry(frame, textvariable=self.output_dir_var)
         out_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
         out_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.output_dir_var))
-        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(row=row, column=2,
-                                                                                                      padx=(0, 5),
-                                                                                                      pady=2,
-                                                                                                      sticky='e')
+        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(
+            row=row, column=2, padx=(0, 5), pady=2, sticky='e'
+        )
         row += 1
 
-        ttk.Label(frame, text="Фильтры (поиск подстроки, регистронезависимо):", font=('', 10, 'bold')).grid(row=row,
-                                                                                                            column=0,
-                                                                                                            columnspan=3,
-                                                                                                            sticky=W,
-                                                                                                            padx=5,
-                                                                                                            pady=5)
+        ttk.Label(frame, text="Фильтры (поиск подстроки, регистронезависимо):", font=('', 10, 'bold')).grid(
+            row=row, column=0, columnspan=3, sticky=W, padx=5, pady=5
+        )
         row += 1
 
         ttk.Label(frame, text="Отправитель:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
@@ -2027,7 +2044,8 @@ class PSTSearchApp(Tk):
         row += 1
 
         ttk.Label(frame, text="Диапазоны дат (YYYY-MM-DD HH:MM:SS или YYYY-MM-DD):", font=('', 10, 'bold')).grid(
-            row=row, column=0, columnspan=3, sticky=W, padx=5, pady=5)
+            row=row, column=0, columnspan=3, sticky=W, padx=5, pady=5
+        )
         row += 1
 
         ttk.Label(frame, text="Отправлено после:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
@@ -2043,10 +2061,9 @@ class PSTSearchApp(Tk):
         ttk.Entry(frame, textvariable=self.received_before_var).grid(row=row, column=1, sticky='ew', padx=5, pady=2)
         row += 1
 
-        ttk.Label(frame, text="Диапазоны часов (HH-HH, например 8-17):", font=('', 10, 'bold')).grid(row=row, column=0,
-                                                                                                     columnspan=3,
-                                                                                                     sticky=W, padx=5,
-                                                                                                     pady=5)
+        ttk.Label(frame, text="Диапазоны часов (HH-HH, например 8-17):", font=('', 10, 'bold')).grid(
+            row=row, column=0, columnspan=3, sticky=W, padx=5, pady=5
+        )
         row += 1
 
         ttk.Label(frame, text="Время отправки:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
@@ -2071,8 +2088,9 @@ class PSTSearchApp(Tk):
         source_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.source_var))
         btn_frame = ttk.Frame(frame)
         btn_frame.grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
-        ttk.Button(btn_frame, text="Файл",
-                   command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])).pack(side=LEFT, padx=1)
+        ttk.Button(
+            btn_frame, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
+        ).pack(side=LEFT, padx=1)
         ttk.Button(btn_frame, text="Папка", command=lambda: self.browse_folder(self.source_var)).pack(side=LEFT, padx=1)
         row += 1
 
@@ -2080,29 +2098,27 @@ class PSTSearchApp(Tk):
         out_entry = ttk.Entry(frame, textvariable=self.output_dir_var)
         out_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
         out_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.output_dir_var))
-        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(row=row, column=2,
-                                                                                                      padx=(0, 5),
-                                                                                                      pady=2,
-                                                                                                      sticky='e')
+        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(
+            row=row, column=2, padx=(0, 5), pady=2, sticky='e'
+        )
         row += 1
 
         ttk.Label(frame, text="Файл с доменами:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
         domains_entry = ttk.Entry(frame, textvariable=self.domains_file_var)
         domains_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
         domains_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.domains_file_var))
-        ttk.Button(frame, text="Обзор", command=lambda: self.browse_file(self.domains_file_var,
-                                                                         [("Text files", "*.txt"),
-                                                                          ("All files", "*.*")])).grid(row=row,
-                                                                                                       column=2,
-                                                                                                       padx=(0, 5),
-                                                                                                       pady=2,
-                                                                                                       sticky='e')
+        ttk.Button(
+            frame, text="Обзор",
+            command=lambda: self.browse_file(self.domains_file_var, [("Text files", "*.txt"), ("All files", "*.*")])
+        ).grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
         row += 1
 
-        ttk.Label(frame, text="Диапазон дат (ДД-ММ-ГГГГ:ДД-ММ-ГГГГ, опционально):").grid(row=row, column=0, sticky=W,
-                                                                                         padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.date_range_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
-                                                                pady=2)
+        ttk.Label(frame, text="Диапазон дат (ДД-ММ-ГГГГ:ДД-ММ-ГГГГ, опционально):").grid(
+            row=row, column=0, sticky=W, padx=5, pady=2
+        )
+        ttk.Entry(frame, textvariable=self.domains_date_range_var).grid(
+            row=row, column=1, columnspan=2, sticky='ew', padx=5, pady=2
+        )
         row += 1
 
         frame.grid_rowconfigure(row, weight=1)
@@ -2120,8 +2136,9 @@ class PSTSearchApp(Tk):
         source_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.source_var))
         btn_frame = ttk.Frame(frame)
         btn_frame.grid(row=row, column=2, padx=5, pady=2, sticky='e')
-        ttk.Button(btn_frame, text="Файл",
-                   command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])).pack(side=LEFT, padx=1)
+        ttk.Button(
+            btn_frame, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
+        ).pack(side=LEFT, padx=1)
         ttk.Button(btn_frame, text="Папка", command=lambda: self.browse_folder(self.source_var)).pack(side=LEFT, padx=1)
         row += 1
 
@@ -2129,29 +2146,27 @@ class PSTSearchApp(Tk):
         out_entry = ttk.Entry(frame, textvariable=self.output_dir_var)
         out_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
         out_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.output_dir_var))
-        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(row=row, column=2,
-                                                                                                      padx=(0, 5),
-                                                                                                      pady=2,
-                                                                                                      sticky='e')
+        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(
+            row=row, column=2, padx=(0, 5), pady=2, sticky='e'
+        )
         row += 1
 
         ttk.Label(frame, text="Файл с фразами:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
         phrases_entry = ttk.Entry(frame, textvariable=self.phrases_file_var)
         phrases_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
         phrases_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.phrases_file_var))
-        ttk.Button(frame, text="Обзор", command=lambda: self.browse_file(self.phrases_file_var,
-                                                                         [("Text files", "*.txt"),
-                                                                          ("All files", "*.*")])).grid(row=row,
-                                                                                                       column=2,
-                                                                                                       padx=(0, 5),
-                                                                                                       pady=2,
-                                                                                                       sticky='e')
+        ttk.Button(
+            frame, text="Обзор",
+            command=lambda: self.browse_file(self.phrases_file_var, [("Text files", "*.txt"), ("All files", "*.*")])
+        ).grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
         row += 1
 
-        ttk.Label(frame, text="Диапазон дат (ДД-ММ-ГГГГ:ДД-ММ-ГГГГ, опционально):").grid(row=row, column=0, sticky=W,
-                                                                                         padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.date_range_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
-                                                                pady=2)
+        ttk.Label(frame, text="Диапазон дат (ДД-ММ-ГГГГ:ДД-ММ-ГГГГ, опционально):").grid(
+            row=row, column=0, sticky=W, padx=5, pady=2
+        )
+        ttk.Entry(frame, textvariable=self.phrases_date_range_var).grid(
+            row=row, column=1, columnspan=2, sticky='ew', padx=5, pady=2
+        )
         row += 1
 
         frame.grid_rowconfigure(row, weight=1)
@@ -2208,7 +2223,7 @@ class PSTSearchApp(Tk):
                         )
                         if report_path:
                             msg_text += f"\n\nСводный отчёт сохранён:\n{report_path}"
-                        messagebox.showinfo("Готово", msg_text)
+                        self.after(10, lambda txt=msg_text: messagebox.showinfo("Готово", txt))
                 else:
                     self.log(item)
         except queue.Empty:
@@ -2290,8 +2305,8 @@ class PSTSearchApp(Tk):
                 if not domains:
                     raise ValueError("Файл доменов пуст.")
                 params['domains'] = domains
-                if self.date_range_var.get().strip():
-                    params['date_range'] = parse_date_range(self.date_range_var.get())
+                if self.domains_date_range_var.get().strip():
+                    params['date_range'] = parse_date_range(self.domains_date_range_var.get())
 
             else:  # phrases
                 if not self.phrases_file_var.get().strip():
@@ -2301,8 +2316,8 @@ class PSTSearchApp(Tk):
                 if not phrases:
                     raise ValueError("Файл фраз пуст.")
                 params['phrases'] = phrases
-                if self.date_range_var.get().strip():
-                    params['date_range'] = parse_date_range(self.date_range_var.get())
+                if self.phrases_date_range_var.get().strip():
+                    params['date_range'] = parse_date_range(self.phrases_date_range_var.get())
 
         except Exception as e:
             messagebox.showerror("Ошибка в параметрах", str(e))
@@ -2312,7 +2327,7 @@ class PSTSearchApp(Tk):
         self.status_var.set("Инициализация поиска...")
         self.search_thread = SearchThread(params, self.log_queue, self.stop_event)
         self.search_thread.start()
-        self.save_config()
+        self.save_config(show_warning=False)
 
     def stop_search(self):
         if self.search_thread and self.search_thread.is_alive():
@@ -2327,12 +2342,19 @@ class PSTSearchApp(Tk):
             if messagebox.askyesno("Подтверждение", "Поиск ещё выполняется. Остановить и выйти?"):
                 self.stop_event.set()
                 self.search_thread.join(timeout=2)
+                if self.search_thread.is_alive():
+                    if not messagebox.askyesno(
+                            "Поток не завершился",
+                            "Поток поиска не остановился за 2 секунды.\n"
+                            "Принудительно закрыть окно? (Текущее письмо может быть потеряно.)"
+                    ):
+                        return
             else:
                 return
-        self.save_config()
+        self.save_config(show_warning=False)
         self.destroy()
 
-    def save_config(self):
+    def save_config(self, show_warning=True):
         config = {
             'mode': self.mode_var.get(),
             'source': normalize_path(self.source_var.get()),
@@ -2348,7 +2370,8 @@ class PSTSearchApp(Tk):
             'received_time': self.received_time_var.get(),
             'domains_file': normalize_path(self.domains_file_var.get()),
             'phrases_file': normalize_path(self.phrases_file_var.get()),
-            'date_range': self.date_range_var.get(),
+            'domains_date_range': self.domains_date_range_var.get(),
+            'phrases_date_range': self.phrases_date_range_var.get(),
             'verbose': self.verbose_var.get(),
             'deduplicate': self.deduplicate_var.get(),
         }
@@ -2358,6 +2381,15 @@ class PSTSearchApp(Tk):
                 json.dump(config, f, ensure_ascii=False, indent=2)
         except Exception as e:
             print(f"Не удалось сохранить конфигурацию: {e}")
+            if show_warning:
+                try:
+                    if self.winfo_exists():
+                        messagebox.showwarning(
+                            "Настройки",
+                            f"Не удалось сохранить настройки в файл:\n{config_path}\n\n{e}"
+                        )
+                except Exception:
+                    pass
 
     def load_config(self):
         config_path = self.get_config_path()
@@ -2366,7 +2398,7 @@ class PSTSearchApp(Tk):
         try:
             with open(config_path, 'r', encoding='utf-8') as f:
                 config = json.load(f)
-            self.mode_var.set(config.get('mode', 'standard'))
+            saved_mode = config.get('mode', 'standard')
             self.source_var.set(normalize_path(config.get('source', '')))
             self.output_dir_var.set(normalize_path(config.get('output_dir', '')))
             self.sender_var.set(config.get('sender', ''))
@@ -2380,16 +2412,20 @@ class PSTSearchApp(Tk):
             self.received_time_var.set(config.get('received_time', ''))
             self.domains_file_var.set(normalize_path(config.get('domains_file', '')))
             self.phrases_file_var.set(normalize_path(config.get('phrases_file', '')))
-            self.date_range_var.set(config.get('date_range', ''))
+            # Совместимость со старым ключом date_range
+            legacy_dr = config.get('date_range', '')
+            self.domains_date_range_var.set(config.get('domains_date_range', legacy_dr))
+            self.phrases_date_range_var.set(config.get('phrases_date_range', legacy_dr))
             self.verbose_var.set(config.get('verbose', False))
             self.deduplicate_var.set(config.get('deduplicate', True))
 
-            if self.mode_var.get() == 'standard':
+            if saved_mode == 'standard':
                 self.notebook.select(0)
-            elif self.mode_var.get() == 'domains':
+            elif saved_mode == 'domains':
                 self.notebook.select(1)
             else:
                 self.notebook.select(2)
+            self.mode_var.set(saved_mode)
         except Exception as e:
             print(f"Не удалось загрузить конфигурацию: {e}")
 
