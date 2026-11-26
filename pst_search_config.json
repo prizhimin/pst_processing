@@ -1,0 +1,19 @@
+{
+  "mode": "standard",
+  "source": "Y:\\Загрузки",
+  "output_dir": "R:\\Output",
+  "sender": "",
+  "subject": "",
+  "body": "задвоен",
+  "sent_after": "",
+  "sent_before": "",
+  "received_after": "",
+  "received_before": "",
+  "sent_time": "",
+  "received_time": "",
+  "domains_file": "C:\\Users\\prinv\\PycharmProjects\\pst_processing\\domains.txt",
+  "phrases_file": "C:\\Users\\npri002\\PycharmProjects\\pst_processing\\phrases.txt",
+  "date_range": "",
+  "verbose": true,
+  "deduplicate": true
+}
