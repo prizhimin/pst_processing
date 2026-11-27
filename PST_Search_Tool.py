@@ -2043,7 +2043,7 @@ class SearchThread(threading.Thread):
 class PSTSearchApp(Tk):
     def __init__(self):
         super().__init__()
-        self.title("PST Search Tool")
+        self.title("Поиск в PST-файлах (Прижимин Н.В.)")
         self.geometry("780x660")
         self.minsize(740, 560)
         self.center_window()
