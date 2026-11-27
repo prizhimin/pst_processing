@@ -3,10 +3,10 @@
 
 """
 Графический инструмент для многопоточного поиска в PST-файлах.
-Поддерживает поиск по полям/датам, по списку доменов и по списку фраз,
+Поддерживает поиск по полям/датам, по списку доменов, по списку email-адресов и по списку фраз,
 извлечение оригинальных имён вложений и получателей через MAPI-теги pypff,
 дедупликацию писем (по Message-ID и содержимому, включая уже выгруженные в папку)
-и генерацию сводного отчёта в Excel (.xlsx) / CSV (.csv).
+и генерацию сводного отчёта в Excel (.xlsx) / CSV (.csv) с относительными ссылками.
 
 Автор: Прижимин Н.В.
 26.11.2026
@@ -171,15 +171,12 @@ def decode_mapi_bytes(raw_data):
     if not data:
         return ""
 
-    # Явный BOM UTF-16
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
         try:
             return data.decode('utf-16').rstrip('\x00').strip()
         except UnicodeDecodeError:
             pass
 
-    # Проверяем признаки UTF-16LE: чётная длина и преобладание 0x00 (ASCII/пунктуация)
-    # или 0x04 (кириллица) на нечётных позициях
     if len(data) >= 2 and len(data) % 2 == 0:
         odd_bytes = data[1::2]
         utf16_markers = odd_bytes.count(0x00) + odd_bytes.count(0x04)
@@ -197,7 +194,6 @@ def decode_mapi_bytes(raw_data):
             except UnicodeDecodeError:
                 pass
 
-    # Перебираем однобайтовые и UTF-8 кандидаты со скорингом качества текста
     best_text = None
     best_score = None
     for enc in ('utf-8', 'cp1251', 'koi8-r', 'latin1'):
@@ -329,13 +325,9 @@ def decode_body_bytes(raw_bytes, hinted_charset=None):
             continue
 
     if valid_decodings:
-        # 1. UTF-8 успешно декодировался строго и без штрафов — сильное свидетельство,
-        #    что именно так и было закодировано. Реальный cp1251/koi8-r текст с кириллицей
-        #    почти никогда не образует валидных utf-8 последовательностей.
         for score, enc, decoded in valid_decodings:
             if enc == 'utf-8' and score[0] == 0:
                 return decoded
-        # 2. Доверяем явно объявленному charset
         explicit_hints = {
             c.lower().replace('windows-', 'cp')
             for c in (hinted_charset, meta_charset) if c
@@ -343,7 +335,6 @@ def decode_body_bytes(raw_bytes, hinted_charset=None):
         for score, enc, decoded in valid_decodings:
             if enc in explicit_hints and score[0] == 0:
                 return decoded
-        # 3. Лучший по скорингу
         valid_decodings.sort(key=lambda item: item[0], reverse=True)
         return valid_decodings[0][2]
 
@@ -433,6 +424,17 @@ def _replace_semicolons_outside_quotes(text):
     return ''.join(out)
 
 
+def _format_name_and_email(name, addr):
+    """Форматирует пару (имя, адрес) в 'Имя <email>', если присутствуют оба, либо возвращает доступное."""
+    clean_name = unescape_html_entities(str(name or '')).strip(' "\'')
+    clean_addr = unescape_html_entities(str(addr or '')).strip(' <>"\'')
+    if clean_name and clean_addr and clean_addr.lower() in clean_name.lower():
+        clean_name = EMAIL_REGEX.sub('', clean_name).strip(' <>()"\'')
+    if clean_name and clean_addr:
+        return f"{clean_name} <{clean_addr}>"
+    return clean_addr or clean_name
+
+
 def _split_address_list(raw_str):
     """Разбивает строку адресов (разделённых запятой или точкой с запятой вне кавычек) на отдельные записи."""
     if not raw_str:
@@ -445,14 +447,9 @@ def _split_address_list(raw_str):
         parsed = getaddresses([normalized_sep])
         formatted = []
         for name, addr in parsed:
-            name = name.strip(' "\'')
-            addr = addr.strip()
-            if name and addr and addr.lower() not in name.lower():
-                formatted.append(f"{name} <{addr}>")
-            elif addr:
-                formatted.append(addr)
-            elif name:
-                formatted.append(name)
+            item = _format_name_and_email(name, addr)
+            if item:
+                formatted.append(item)
         if formatted:
             return formatted
 
@@ -477,8 +474,6 @@ def _extract_mapi_recipients_table(message, log_callback=None):
 
         rec_items = []
         if recs_container is not None:
-            # Перехватываем любое исключение от list() — pypff может бросить
-            # не только TypeError, но и RuntimeError/AttributeError на «сломанных» контейнерах.
             try:
                 rec_items = list(recs_container)
             except Exception:
@@ -515,7 +510,8 @@ def _extract_mapi_recipients_table(message, log_callback=None):
             for attr in ('email_address', 'smtp_address'):
                 val = safe_to_str(getattr(rec, attr, None))
                 if val:
-                    smtp_addr = val
+                    if '@' in val or not smtp_addr:
+                        smtp_addr = val
                     break
 
             tags = read_mapi_record_sets_tags(
@@ -524,17 +520,16 @@ def _extract_mapi_recipients_table(message, log_callback=None):
             if MAPI_RECIPIENT_NAME_TAG in tags and not disp_name:
                 disp_name = unescape_html_entities(decode_mime_string(tags[MAPI_RECIPIENT_NAME_TAG])).strip()
             if MAPI_RECIPIENT_SMTP_TAG in tags:
-                smtp_addr = tags[MAPI_RECIPIENT_SMTP_TAG].strip()
+                cand_smtp = tags[MAPI_RECIPIENT_SMTP_TAG].strip()
+                if '@' in cand_smtp or not smtp_addr:
+                    smtp_addr = cand_smtp
             if MAPI_RECIPIENT_EMAIL_TAG in tags and not raw_email:
                 raw_email = tags[MAPI_RECIPIENT_EMAIL_TAG].strip()
 
-            best_email = smtp_addr or (raw_email if '@' in raw_email else "")
-            if disp_name and best_email and best_email.lower() not in disp_name.lower():
-                results.append(f"{disp_name} <{best_email}>")
-            elif best_email:
-                results.append(best_email)
-            elif disp_name:
-                results.append(disp_name)
+            best_email = smtp_addr if '@' in smtp_addr else (raw_email if '@' in raw_email else "")
+            formatted = _format_name_and_email(disp_name, best_email or disp_name)
+            if formatted:
+                results.append(formatted)
     except Exception as e:
         if log_callback:
             log_callback(f"    [DEBUG] Ошибка чтения MAPI-таблицы получателей: {e}")
@@ -576,8 +571,6 @@ def extract_all_recipients(message, headers_lines=None, log_callback=None):
         if val:
             raw_candidates.extend(_split_address_list(val))
 
-    # Умная дедупликация с обогащением: если сначала встретился голый email, а позже — 'Имя <email>',
-    # обновляем запись более полным вариантом и актуализируем индекс всех его адресов.
     deduped = []
     email_to_index = {}
     seen_strings = set()
@@ -641,12 +634,28 @@ def extract_domains_from_text(text):
     return domains
 
 
+def extract_emails_from_text(text):
+    """Извлекает все email-адреса из строки в нижнем регистре."""
+    if not text:
+        return set()
+    return {email.lower() for email in EMAIL_REGEX.findall(str(text))}
+
+
 def normalize_domain(domain):
     """Нормализует домен: убирает @ в начале, приводит к нижнему регистру."""
     domain = domain.strip().lower()
     if domain.startswith('@'):
         domain = domain[1:]
     return domain
+
+
+def normalize_email(email_str):
+    """Нормализует email-адрес из строки конфигурации (убирает угловые скобки, пробелы, приводит к нижнему регистру)."""
+    if not email_str:
+        return ""
+    cleaned = str(email_str).strip().strip('<>').strip().lower()
+    m = EMAIL_REGEX.search(cleaned)
+    return m.group(0).lower() if m else cleaned
 
 
 def sanitize_filename(filename):
@@ -814,8 +823,7 @@ def _normalize_body_for_fingerprint(body):
     """
     Нормализует тело письма для отпечатка дедупликации.
     Должно совпадать при записи (compute_message_fingerprint) и при перечитывании
-    сохранённых файлов (load_existing_fingerprints) — иначе legacy-файлы
-    не будут распознаны как дубликаты.
+    сохранённых файлов (load_existing_fingerprints).
     """
     if not body:
         return ""
@@ -848,10 +856,6 @@ def load_existing_fingerprints(output_base, log_callback):
     """
     Сканирует папку вывода и собирает отпечатки уже выгруженных писем (.txt),
     чтобы при повторном запуске не создавать дубликаты.
-
-    Для файлов с полем ОТПЕЧАТОК в метаданных — читаем его сразу и прерываем чтение.
-    Для legacy-файлов (без поля ОТПЕЧАТОК) — читаем тело полностью и восстанавливаем хэш
-    через _normalize_body_for_fingerprint, чтобы гарантированно совпасть с записанным.
     """
     existing = set()
     if not output_base or not os.path.isdir(output_base):
@@ -1079,12 +1083,24 @@ def extract_message_metadata(message, log_callback=None):
         if '@' in raw_se:
             sender_email = raw_se
 
-    if sender_header and sender_name and sender_name.lower() not in sender_header.lower():
+    if not sender_email or '@' not in sender_email:
+        extra_headers = []
+        if headers_lines:
+            extra_headers = get_header_value(headers_lines, 'Sender') + get_header_value(headers_lines, 'Reply-To')
+        for h_cand in ([sender_header] if sender_header else []) + extra_headers:
+            m_email = EMAIL_REGEX.search(h_cand or '')
+            if m_email:
+                sender_email = m_email.group(0)
+                break
+
+    if sender_name and sender_email and '@' in sender_email:
+        sender_display = _format_name_and_email(sender_name, sender_email)
+    elif sender_header and sender_name and sender_name.lower() not in sender_header.lower():
         sender_display = f"{sender_name} ({sender_header})"
     elif sender_header:
         sender_display = sender_header
     elif sender_name and sender_email and sender_email.lower() not in sender_name.lower():
-        sender_display = f"{sender_name} <{sender_email}>"
+        sender_display = _format_name_and_email(sender_name, sender_email)
     else:
         sender_display = sender_name or sender_email or "Неизвестный_отправитель"
 
@@ -1241,10 +1257,33 @@ def check_date_in_range(sent, received, date_range):
     return True
 
 
+def _get_relative_target(target_abs_path, base_dir):
+    """Возвращает относительный путь от base_dir до target_abs_path (или исходный путь, если диски разные)."""
+    if not target_abs_path:
+        return ""
+    try:
+        return os.path.relpath(target_abs_path, base_dir)
+    except ValueError:
+        return target_abs_path
+
+
+def _make_relative_hyperlink_formula(target_abs_path, base_dir, link_label):
+    """
+    Формирует Excel-формулу =HYPERLINK("относительный\путь", "Подпись"),
+    которая остаётся рабочей после переноса выходной папки в любое другое место.
+    """
+    rel_target = _get_relative_target(target_abs_path, base_dir)
+    if not rel_target:
+        return ""
+    escaped_rel = rel_target.replace('"', '""')
+    escaped_label = link_label.replace('"', '""')
+    return f'=HYPERLINK("{escaped_rel}", "{escaped_label}")'
+
+
 def generate_summary_report(output_base, records, pst_stats, mode, log_callback):
     """
     Генерирует сводный отчёт в формате Excel (.xlsx) (если установлен openpyxl)
-    или CSV (.csv) в корне выходной папки.
+    или CSV (.csv) в корне выходной папки с относительными путями к письмам и вложениям.
     """
     os.makedirs(output_base, exist_ok=True)
     timestamp = datetime.now(GMT3).strftime('%Y%m%d_%H%M%S')
@@ -1274,8 +1313,6 @@ def generate_summary_report(output_base, records, pst_stats, mode, log_callback)
             headers_msgs = [
                 "№",
                 "PST-архив",
-                "Папка в PST",
-                "ID в PST",
                 "Отправлено (GMT+3)",
                 "Получено (GMT+3)",
                 "Отправитель",
@@ -1300,11 +1337,12 @@ def generate_summary_report(output_base, records, pst_stats, mode, log_callback)
 
             for idx, rec in enumerate(sorted_records, 1):
                 row_num = idx + 1
+                txt_formula = _make_relative_hyperlink_formula(rec['txt_path'], output_base, "Открыть письмо")
+                att_formula = _make_relative_hyperlink_formula(rec['att_dir'], output_base, "Открыть папку")
+
                 row_values = [
                     idx,
                     rec['pst_name'],
-                    rec['folder_path'],
-                    rec['msg_num'],
                     rec['sent_dt'],
                     rec['received_dt'],
                     rec['sender'],
@@ -1313,8 +1351,8 @@ def generate_summary_report(output_base, records, pst_stats, mode, log_callback)
                     rec['matched_criteria'],
                     rec['attachments_count'],
                     rec['attachments_names'],
-                    "Открыть письмо" if rec['txt_path'] else "",
-                    "Открыть папку" if rec['att_dir'] else "",
+                    txt_formula,
+                    att_formula,
                     rec['body_preview']
                 ]
                 ws_msgs.append(row_values)
@@ -1327,29 +1365,26 @@ def generate_summary_report(output_base, records, pst_stats, mode, log_callback)
                     if row_fill:
                         cell.fill = row_fill
 
-                    if col_idx in (1, 4, 11):
+                    if col_idx in (1, 9):
                         cell.alignment = Alignment(horizontal="center", vertical="top")
-                    elif col_idx in (5, 6):
+                    elif col_idx in (3, 4):
                         cell.number_format = "dd.mm.yyyy hh:mm:ss"
                         cell.alignment = Alignment(horizontal="center", vertical="top")
-                    elif col_idx == 13 and rec['txt_path']:
-                        cell.hyperlink = rec['txt_path']
+                    elif col_idx == 11 and txt_formula:
                         cell.font = link_font
                         cell.alignment = Alignment(horizontal="center", vertical="top")
-                    elif col_idx == 14 and rec['att_dir']:
-                        cell.hyperlink = rec['att_dir']
+                    elif col_idx == 12 and att_formula:
                         cell.font = link_font
                         cell.alignment = Alignment(horizontal="center", vertical="top")
                     else:
                         cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
             if sorted_records:
-                ws_msgs.auto_filter.ref = f"A1:O{len(sorted_records) + 1}"
-
+                ws_msgs.auto_filter.ref = f"A1:M{len(sorted_records) + 1}"
             col_widths_msgs = {
-                1: 6, 2: 28, 3: 24, 4: 10, 5: 20, 6: 20,
-                7: 30, 8: 32, 9: 38, 10: 25, 11: 12,
-                12: 35, 13: 18, 14: 18, 15: 45
+                1: 6, 2: 28, 3: 20, 4: 20, 5: 30, 6: 32,
+                7: 38, 8: 25, 9: 12, 10: 35, 11: 18,
+                12: 18, 13: 45
             }
             for col_idx, width in col_widths_msgs.items():
                 ws_msgs.column_dimensions[get_column_letter(col_idx)].width = width
@@ -1431,19 +1466,21 @@ def generate_summary_report(output_base, records, pst_stats, mode, log_callback)
         with open(csv_path, 'w', encoding='utf-8-sig', newline='') as f:
             writer = csv.writer(f, delimiter=';')
             writer.writerow([
-                "№", "PST-архив", "Папка в PST", "ID в PST",
+                "№", "PST-архив",
                 "Отправлено (GMT+3)", "Получено (GMT+3)",
                 "Отправитель", "Получатели", "Тема",
                 "Сработавший критерий", "Кол-во вложений", "Имена вложений",
-                "Путь к файлу письма", "Путь к папке вложений", "Фрагмент текста"
+                "Относительный путь к письму", "Относительный путь к вложениям", "Фрагмент текста"
             ])
             for idx, rec in enumerate(sorted_records, 1):
+                rel_txt = _get_relative_target(rec['txt_path'], output_base)
+                rel_att = _get_relative_target(rec['att_dir'], output_base)
                 writer.writerow([
-                    idx, rec['pst_name'], rec['folder_path'], rec['msg_num'],
+                    idx, rec['pst_name'],
                     rec['sent_str'], rec['received_str'],
                     rec['sender'], rec['recipients'], rec['subject'],
                     rec['matched_criteria'], rec['attachments_count'], rec['attachments_names'],
-                    rec['txt_path'], rec['att_dir'], rec['body_preview']
+                    rel_txt, rel_att, rec['body_preview']
                 ])
         log_callback(f"[+] Сводный отчёт CSV сохранён: {csv_path}")
         return csv_path
@@ -1681,37 +1718,48 @@ class SearchThread(threading.Thread):
                 'status': status
             })
 
-    def _extract_domains_from_meta(self, meta, target_domains_set):
-        """
-        Извлекает все домены из уже собранных метаданных письма (отправитель + все получатели),
-        не дублируя парсинг MAPI-таблиц и заголовков.
-        """
-        message_domains = set()
-        message_domains.update(extract_domains_from_text(meta['sender_display']))
-        for val in meta.get('sender_tags_values', ()):
-            message_domains.update(extract_domains_from_text(val))
+    def _collect_all_addresses_from_meta(self, meta):
+        """Собирает все строки адресов (отправитель + заголовки + получатели) из метаданных письма."""
+        chunks = [meta['sender_display']]
+        chunks.extend(meta.get('sender_tags_values', ()))
 
         if meta['headers_lines']:
             for header_name in (
                     'From', 'Sender', 'Reply-To', 'Return-Path',
-                    'To', 'Cc', 'Bcc', 'Delivered-To', 'X-Original-To', 'Envelope-To', 'X-Envelope-To'
+                    'To', 'Cc', 'Bcc', 'Delivered-To', 'X-Original-To', 'Envelope-To', 'X-Envelope-To', 'Apparently-To'
             ):
-                vals = get_header_value(meta['headers_lines'], header_name)
-                for val in vals:
-                    message_domains.update(extract_domains_from_text(val))
+                chunks.extend(get_header_value(meta['headers_lines'], header_name))
 
-        for recipient_entry in meta['recipients_list']:
-            message_domains.update(extract_domains_from_text(recipient_entry))
+        chunks.extend(meta['recipients_list'])
+        return chunks
 
+    def _extract_domains_from_meta(self, meta, target_domains_set):
+        """Извлекает все совпавшие домены из уже собранных метаданных письма."""
+        message_domains = set()
+        for chunk in self._collect_all_addresses_from_meta(meta):
+            message_domains.update(extract_domains_from_text(chunk))
         return sorted(message_domains.intersection(target_domains_set))
 
-    def _matches_standard_criteria(self, sender, subject, body, received, sent, filters):
+    def _extract_emails_from_meta(self, meta, target_emails_set):
+        """Извлекает все совпавшие email-адреса из уже собранных метаданных письма."""
+        message_emails = set()
+        for chunk in self._collect_all_addresses_from_meta(meta):
+            message_emails.update(extract_emails_from_text(chunk))
+        return sorted(message_emails.intersection(target_emails_set))
+
+    def _matches_standard_criteria(self, sender, recipients_str, subject, body, received, sent, filters):
         """Проверка стандартных фильтров. Возвращает список сработавших условий или None."""
         matched = []
         if filters.get('sender'):
             if filters['sender'].lower() not in sender.lower():
                 return None
             matched.append(f"Отправитель: {filters['sender']}")
+
+        if filters.get('participant'):
+            needle = filters['participant'].lower()
+            if needle not in sender.lower() and needle not in (recipients_str or '').lower():
+                return None
+            matched.append(f"Участник: {filters['participant']}")
 
         if filters.get('subject'):
             if filters['subject'].lower() not in subject.lower():
@@ -1783,12 +1831,14 @@ class SearchThread(threading.Thread):
 
         filters = self.params.get('filters', {})
         target_domains_set = set(self.params.get('domains', []))
+        target_emails_set = set(self.params.get('emails', []))
         phrases = self.params.get('phrases', [])
         date_range = self.params.get('date_range')
 
         mode_labels = {
             'standard': 'ФИЛЬТРЫ',
             'domains': 'НАЙДЕННЫЕ ДОМЕНЫ',
+            'emails': 'НАЙДЕННЫЕ EMAIL',
             'phrases': 'НАЙДЕННЫЕ ФРАЗЫ',
         }
         matched_label = mode_labels.get(mode, 'КРИТЕРИЙ')
@@ -1829,7 +1879,7 @@ class SearchThread(threading.Thread):
                     if mode == 'standard':
                         body = get_message_body(msg, meta['headers_lines'], debug_logger)
                         matched_items = self._matches_standard_criteria(
-                            meta['sender_display'], meta['subject'], body,
+                            meta['sender_display'], meta['recipients_str'], meta['subject'], body,
                             meta['received'], meta['sent'], filters
                         )
                         if matched_items is None:
@@ -1842,6 +1892,15 @@ class SearchThread(threading.Thread):
                         if date_range and not check_date_in_range(meta['sent'], meta['received'], date_range):
                             continue
                         matched_items = found_domains
+                        body = get_message_body(msg, meta['headers_lines'], debug_logger)
+
+                    elif mode == 'emails':
+                        found_emails = self._extract_emails_from_meta(meta, target_emails_set)
+                        if not found_emails:
+                            continue
+                        if date_range and not check_date_in_range(meta['sent'], meta['received'], date_range):
+                            continue
+                        matched_items = found_emails
                         body = get_message_body(msg, meta['headers_lines'], debug_logger)
 
                     elif mode == 'phrases':
@@ -1904,8 +1963,8 @@ class PSTSearchApp(Tk):
     def __init__(self):
         super().__init__()
         self.title("PST Search Tool")
-        self.geometry("780x610")
-        self.minsize(740, 520)
+        self.geometry("780x635")
+        self.minsize(740, 540)
         self.center_window()
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -1918,6 +1977,7 @@ class PSTSearchApp(Tk):
         self.source_var = StringVar()
         self.output_dir_var = StringVar()
         self.sender_var = StringVar()
+        self.participant_var = StringVar()
         self.subject_var = StringVar()
         self.body_var = StringVar()
         self.sent_after_var = StringVar()
@@ -1927,8 +1987,10 @@ class PSTSearchApp(Tk):
         self.sent_time_var = StringVar()
         self.received_time_var = StringVar()
         self.domains_file_var = StringVar()
+        self.emails_file_var = StringVar()
         self.phrases_file_var = StringVar()
         self.domains_date_range_var = StringVar()
+        self.emails_date_range_var = StringVar()
         self.phrases_date_range_var = StringVar()
         self.verbose_var = BooleanVar(value=False)
         self.deduplicate_var = BooleanVar(value=True)
@@ -1954,9 +2016,7 @@ class PSTSearchApp(Tk):
 
     def get_config_path(self):
         if getattr(sys, 'frozen', False):
-            base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-            config_dir = os.path.join(base_dir, "PST_Search_Tool")
-            os.makedirs(config_dir, exist_ok=True)
+            config_dir = os.path.dirname(sys.executable)
         else:
             config_dir = os.path.dirname(os.path.abspath(__file__))
         return os.path.join(config_dir, "pst_search_config.json")
@@ -1972,6 +2032,10 @@ class PSTSearchApp(Tk):
         self.frame_dom = ttk.Frame(self.notebook)
         self.notebook.add(self.frame_dom, text="По доменам")
         self.create_domains_widgets()
+
+        self.frame_eml = ttk.Frame(self.notebook)
+        self.notebook.add(self.frame_eml, text="По email-адресам")
+        self.create_emails_widgets()
 
         self.frame_phr = ttk.Frame(self.notebook)
         self.notebook.add(self.frame_phr, text="По фразам")
@@ -2032,6 +2096,11 @@ class PSTSearchApp(Tk):
         ttk.Label(frame, text="Отправитель:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
         ttk.Entry(frame, textvariable=self.sender_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
                                                             pady=2)
+        row += 1
+
+        ttk.Label(frame, text="Участник (отпр./получ.):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        ttk.Entry(frame, textvariable=self.participant_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
+                                                                 pady=2)
         row += 1
 
         ttk.Label(frame, text="Тема:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
@@ -2123,6 +2192,54 @@ class PSTSearchApp(Tk):
 
         frame.grid_rowconfigure(row, weight=1)
 
+    def create_emails_widgets(self):
+        frame = self.frame_eml
+        frame.columnconfigure(0, weight=0)
+        frame.columnconfigure(1, weight=1)
+        frame.columnconfigure(2, weight=0)
+
+        row = 0
+        ttk.Label(frame, text="PST источник (файл или папка):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        source_entry = ttk.Entry(frame, textvariable=self.source_var)
+        source_entry.grid(row=row, column=1, padx=5, pady=2, sticky='ew')
+        source_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.source_var))
+        btn_frame = ttk.Frame(frame)
+        btn_frame.grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
+        ttk.Button(
+            btn_frame, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
+        ).pack(side=LEFT, padx=1)
+        ttk.Button(btn_frame, text="Папка", command=lambda: self.browse_folder(self.source_var)).pack(side=LEFT, padx=1)
+        row += 1
+
+        ttk.Label(frame, text="Выходная папка:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        out_entry = ttk.Entry(frame, textvariable=self.output_dir_var)
+        out_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
+        out_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.output_dir_var))
+        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(
+            row=row, column=2, padx=(0, 5), pady=2, sticky='e'
+        )
+        row += 1
+
+        ttk.Label(frame, text="Файл с email-адресами:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        emails_entry = ttk.Entry(frame, textvariable=self.emails_file_var)
+        emails_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
+        emails_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.emails_file_var))
+        ttk.Button(
+            frame, text="Обзор",
+            command=lambda: self.browse_file(self.emails_file_var, [("Text files", "*.txt"), ("All files", "*.*")])
+        ).grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
+        row += 1
+
+        ttk.Label(frame, text="Диапазон дат (ДД-ММ-ГГГГ:ДД-ММ-ГГГГ, опционально):").grid(
+            row=row, column=0, sticky=W, padx=5, pady=2
+        )
+        ttk.Entry(frame, textvariable=self.emails_date_range_var).grid(
+            row=row, column=1, columnspan=2, sticky='ew', padx=5, pady=2
+        )
+        row += 1
+
+        frame.grid_rowconfigure(row, weight=1)
+
     def create_phrases_widgets(self):
         frame = self.frame_phr
         frame.columnconfigure(0, weight=0)
@@ -2192,6 +2309,8 @@ class PSTSearchApp(Tk):
             self.mode_var.set("standard")
         elif tab == 1:
             self.mode_var.set("domains")
+        elif tab == 2:
+            self.mode_var.set("emails")
         else:
             self.mode_var.set("phrases")
 
@@ -2258,6 +2377,8 @@ class PSTSearchApp(Tk):
                 filters = {}
                 if self.sender_var.get().strip():
                     filters['sender'] = self.sender_var.get().strip()
+                if self.participant_var.get().strip():
+                    filters['participant'] = self.participant_var.get().strip()
                 if self.subject_var.get().strip():
                     filters['subject'] = self.subject_var.get().strip()
                 if self.body_var.get().strip():
@@ -2300,7 +2421,7 @@ class PSTSearchApp(Tk):
             elif mode == 'domains':
                 if not self.domains_file_var.get().strip():
                     raise ValueError("Не указан файл с доменами.")
-                with open(self.domains_file_var.get(), 'r', encoding='utf-8') as f:
+                with open(self.domains_file_var.get(), 'r', encoding='utf-8-sig') as f:
                     domains = [normalize_domain(line) for line in f if line.strip()]
                 if not domains:
                     raise ValueError("Файл доменов пуст.")
@@ -2308,10 +2429,22 @@ class PSTSearchApp(Tk):
                 if self.domains_date_range_var.get().strip():
                     params['date_range'] = parse_date_range(self.domains_date_range_var.get())
 
+            elif mode == 'emails':
+                if not self.emails_file_var.get().strip():
+                    raise ValueError("Не указан файл с email-адресами.")
+                with open(self.emails_file_var.get(), 'r', encoding='utf-8-sig') as f:
+                    emails = [normalize_email(line) for line in f if line.strip()]
+                    emails = [e for e in emails if e]
+                if not emails:
+                    raise ValueError("Файл с email-адресами пуст.")
+                params['emails'] = emails
+                if self.emails_date_range_var.get().strip():
+                    params['date_range'] = parse_date_range(self.emails_date_range_var.get())
+
             else:  # phrases
                 if not self.phrases_file_var.get().strip():
                     raise ValueError("Не указан файл с фразами.")
-                with open(self.phrases_file_var.get(), 'r', encoding='utf-8') as f:
+                with open(self.phrases_file_var.get(), 'r', encoding='utf-8-sig') as f:
                     phrases = [line.strip().lower() for line in f if line.strip()]
                 if not phrases:
                     raise ValueError("Файл фраз пуст.")
@@ -2360,6 +2493,7 @@ class PSTSearchApp(Tk):
             'source': normalize_path(self.source_var.get()),
             'output_dir': normalize_path(self.output_dir_var.get()),
             'sender': self.sender_var.get(),
+            'participant': self.participant_var.get(),
             'subject': self.subject_var.get(),
             'body': self.body_var.get(),
             'sent_after': self.sent_after_var.get(),
@@ -2369,8 +2503,10 @@ class PSTSearchApp(Tk):
             'sent_time': self.sent_time_var.get(),
             'received_time': self.received_time_var.get(),
             'domains_file': normalize_path(self.domains_file_var.get()),
+            'emails_file': normalize_path(self.emails_file_var.get()),
             'phrases_file': normalize_path(self.phrases_file_var.get()),
             'domains_date_range': self.domains_date_range_var.get(),
+            'emails_date_range': self.emails_date_range_var.get(),
             'phrases_date_range': self.phrases_date_range_var.get(),
             'verbose': self.verbose_var.get(),
             'deduplicate': self.deduplicate_var.get(),
@@ -2402,6 +2538,7 @@ class PSTSearchApp(Tk):
             self.source_var.set(normalize_path(config.get('source', '')))
             self.output_dir_var.set(normalize_path(config.get('output_dir', '')))
             self.sender_var.set(config.get('sender', ''))
+            self.participant_var.set(config.get('participant', ''))
             self.subject_var.set(config.get('subject', ''))
             self.body_var.set(config.get('body', ''))
             self.sent_after_var.set(config.get('sent_after', ''))
@@ -2411,10 +2548,11 @@ class PSTSearchApp(Tk):
             self.sent_time_var.set(config.get('sent_time', ''))
             self.received_time_var.set(config.get('received_time', ''))
             self.domains_file_var.set(normalize_path(config.get('domains_file', '')))
+            self.emails_file_var.set(normalize_path(config.get('emails_file', '')))
             self.phrases_file_var.set(normalize_path(config.get('phrases_file', '')))
-            # Совместимость со старым ключом date_range
             legacy_dr = config.get('date_range', '')
             self.domains_date_range_var.set(config.get('domains_date_range', legacy_dr))
+            self.emails_date_range_var.set(config.get('emails_date_range', legacy_dr))
             self.phrases_date_range_var.set(config.get('phrases_date_range', legacy_dr))
             self.verbose_var.set(config.get('verbose', False))
             self.deduplicate_var.set(config.get('deduplicate', True))
@@ -2423,8 +2561,10 @@ class PSTSearchApp(Tk):
                 self.notebook.select(0)
             elif saved_mode == 'domains':
                 self.notebook.select(1)
-            else:
+            elif saved_mode == 'emails':
                 self.notebook.select(2)
+            else:
+                self.notebook.select(3)
             self.mode_var.set(saved_mode)
         except Exception as e:
             print(f"Не удалось загрузить конфигурацию: {e}")
