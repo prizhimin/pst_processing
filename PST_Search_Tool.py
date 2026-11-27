@@ -1814,16 +1814,33 @@ class SearchThread(threading.Thread):
     def _matches_standard_criteria(self, sender, recipients_str, subject, body, received, sent, filters):
         """Проверка стандартных фильтров. Возвращает список сработавших условий или None."""
         matched = []
-        if filters.get('sender'):
-            if filters['sender'].lower() not in sender.lower():
+
+        sender_q = (filters.get('sender') or '').strip().lower()
+        recipient_q = (filters.get('recipient') or '').strip().lower()
+        sr_mode = filters.get('sender_recipient_mode', 'or')
+
+        sender_val = (sender or '').lower()
+        recipients_val = (recipients_str or '').lower()
+
+        if sender_q and recipient_q:
+            sender_ok = sender_q in sender_val
+            recipient_ok = recipient_q in recipients_val
+            if sr_mode == 'and':
+                if not (sender_ok and recipient_ok):
+                    return None
+                matched.append(f"Отправитель И получатель: {filters['sender']} / {filters['recipient']}")
+            else:
+                if not (sender_ok or recipient_ok):
+                    return None
+                matched.append(f"Отправитель ИЛИ получатель: {filters['sender']} / {filters['recipient']}")
+        elif sender_q:
+            if sender_q not in sender_val:
                 return None
             matched.append(f"Отправитель: {filters['sender']}")
-
-        if filters.get('participant'):
-            needle = filters['participant'].lower()
-            if needle not in sender.lower() and needle not in (recipients_str or '').lower():
+        elif recipient_q:
+            if recipient_q not in recipients_val:
                 return None
-            matched.append(f"Участник: {filters['participant']}")
+            matched.append(f"Получатель: {filters['recipient']}")
 
         if filters.get('subject'):
             if filters['subject'].lower() not in subject.lower():
@@ -2027,8 +2044,8 @@ class PSTSearchApp(Tk):
     def __init__(self):
         super().__init__()
         self.title("PST Search Tool")
-        self.geometry("780x635")
-        self.minsize(740, 540)
+        self.geometry("780x660")
+        self.minsize(740, 560)
         self.center_window()
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -2041,7 +2058,8 @@ class PSTSearchApp(Tk):
         self.source_var = StringVar()
         self.output_dir_var = StringVar()
         self.sender_var = StringVar()
-        self.participant_var = StringVar()
+        self.recipient_var = StringVar()
+        self.sender_recipient_mode_var = StringVar(value="or")
         self.subject_var = StringVar()
         self.body_var = StringVar()
         self.sent_after_var = StringVar()
@@ -2162,9 +2180,22 @@ class PSTSearchApp(Tk):
                                                             pady=2)
         row += 1
 
-        ttk.Label(frame, text="Участник (отпр./получ.):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.participant_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
-                                                                 pady=2)
+        ttk.Label(frame, text="Получатель:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        ttk.Entry(frame, textvariable=self.recipient_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
+                                                               pady=2)
+        row += 1
+
+        ttk.Label(frame, text="Условие (если заполнены оба):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        sr_mode_frame = ttk.Frame(frame)
+        sr_mode_frame.grid(row=row, column=1, columnspan=2, sticky=W, padx=5, pady=2)
+        ttk.Radiobutton(
+            sr_mode_frame, text="Отправитель ИЛИ получатель",
+            variable=self.sender_recipient_mode_var, value="or"
+        ).pack(side=LEFT, padx=(0, 15))
+        ttk.Radiobutton(
+            sr_mode_frame, text="И отправитель, И получатель",
+            variable=self.sender_recipient_mode_var, value="and"
+        ).pack(side=LEFT)
         row += 1
 
         ttk.Label(frame, text="Тема:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
@@ -2441,8 +2472,9 @@ class PSTSearchApp(Tk):
                 filters = {}
                 if self.sender_var.get().strip():
                     filters['sender'] = self.sender_var.get().strip()
-                if self.participant_var.get().strip():
-                    filters['participant'] = self.participant_var.get().strip()
+                if self.recipient_var.get().strip():
+                    filters['recipient'] = self.recipient_var.get().strip()
+                filters['sender_recipient_mode'] = self.sender_recipient_mode_var.get()
                 if self.subject_var.get().strip():
                     filters['subject'] = self.subject_var.get().strip()
                 if self.body_var.get().strip():
@@ -2557,7 +2589,8 @@ class PSTSearchApp(Tk):
             'source': normalize_path(self.source_var.get()),
             'output_dir': normalize_path(self.output_dir_var.get()),
             'sender': self.sender_var.get(),
-            'participant': self.participant_var.get(),
+            'recipient': self.recipient_var.get(),
+            'sender_recipient_mode': self.sender_recipient_mode_var.get(),
             'subject': self.subject_var.get(),
             'body': self.body_var.get(),
             'sent_after': self.sent_after_var.get(),
@@ -2602,7 +2635,9 @@ class PSTSearchApp(Tk):
             self.source_var.set(normalize_path(config.get('source', '')))
             self.output_dir_var.set(normalize_path(config.get('output_dir', '')))
             self.sender_var.set(config.get('sender', ''))
-            self.participant_var.set(config.get('participant', ''))
+            self.recipient_var.set(config.get('recipient', ''))
+            sr_mode = config.get('sender_recipient_mode', 'or')
+            self.sender_recipient_mode_var.set(sr_mode if sr_mode in ('or', 'and') else 'or')
             self.subject_var.set(config.get('subject', ''))
             self.body_var.set(config.get('body', ''))
             self.sent_after_var.set(config.get('sent_after', ''))
