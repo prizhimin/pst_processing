@@ -502,6 +502,62 @@ def _extract_mapi_recipients_table(message, log_callback=None):
             smtp_addr = ""
             raw_email = ""
 
+            # В некоторых версиях libpff recipient представлен record_set,
+            # а не объектом с email_address/name. Читаем его записи напрямую.
+            record_values = {}
+            try:
+                entries = getattr(rec, 'entries', None)
+                if entries is None and hasattr(rec, 'get_entries'):
+                    entries = rec.get_entries()
+                if entries:
+                    for entry in entries:
+                        etype = getattr(entry, 'entry_type', None)
+                        if etype is None and hasattr(entry, 'get_entry_type'):
+                            etype = entry.get_entry_type()
+                        if etype not in (0x3001, 0x3002, 0x3003, 0x300B, 0x39FE):
+                            continue
+                        # Не пытаемся безусловно преобразовывать значение в строку:
+                        # часть MAPI-записей имеет бинарный/иной тип, и libpff
+                        # закономерно сообщает об ошибке UTF-8 преобразования.
+                        raw_value = None
+                        try:
+                            string_reader = getattr(entry, 'get_data_as_string', None)
+                            if callable(string_reader):
+                                raw_value = string_reader()
+                        except Exception:
+                            raw_value = None
+
+                        if not raw_value:
+                            try:
+                                raw_value = getattr(entry, 'data_as_string', None)
+                            except Exception:
+                                raw_value = None
+
+                        if not raw_value:
+                            try:
+                                raw_value = getattr(entry, 'data', None)
+                            except Exception:
+                                raw_value = None
+
+                        if raw_value is None:
+                            try:
+                                data_reader = getattr(entry, 'get_data', None)
+                                if callable(data_reader):
+                                    raw_value = data_reader()
+                            except Exception:
+                                raw_value = None
+
+                        try:
+                            value = decode_mapi_bytes(raw_value).strip()
+                        except Exception:
+                            value = ''
+                        if value:
+                            record_values[etype] = value
+            except Exception:
+                # Ошибки отдельных MAPI-записей не должны засорять вывод:
+                # чтение альтернативных источников получателя продолжается ниже.
+                pass
+
             for attr in ('name', 'display_name'):
                 val = safe_to_str(getattr(rec, attr, None))
                 if val:
@@ -526,7 +582,21 @@ def _extract_mapi_recipients_table(message, log_callback=None):
             if MAPI_RECIPIENT_EMAIL_TAG in tags and not raw_email:
                 raw_email = tags[MAPI_RECIPIENT_EMAIL_TAG].strip()
 
-            best_email = smtp_addr if '@' in smtp_addr else (raw_email if '@' in raw_email else "")
+            # MAPI recipient record_set: PR_EMAIL_ADDRESS (0x3003),
+            # PR_SMTP_ADDRESS (0x39FE) / PR_SEARCH_KEY (0x300B).
+            if not smtp_addr and '@' in record_values.get(0x39FE, ''):
+                smtp_addr = record_values[0x39FE]
+            if not raw_email and '@' in record_values.get(0x3003, ''):
+                raw_email = record_values[0x3003]
+            if not disp_name:
+                disp_name = record_values.get(0x3001, '')
+            search_key = record_values.get(0x300B, '')
+            if not smtp_addr and not raw_email and search_key.upper().startswith('SMTP:'):
+                search_key_email = search_key[5:].strip()
+                if '@' in search_key_email:
+                    raw_email = search_key_email
+
+            best_email = smtp_addr if '@' in smtp_addr else (raw_email if '@' in raw_email else '')
             formatted = _format_name_and_email(disp_name, best_email or disp_name)
             if formatted:
                 results.append(formatted)
@@ -1529,6 +1599,7 @@ class SearchThread(threading.Thread):
     def __init__(self, params, log_queue, stop_event):
         super().__init__(daemon=True)
         self.params = params
+        self.domain_diagnostics_lock = threading.Lock()
         self.log_queue = log_queue
         self.stop_event = stop_event
         self.verbose = params.get('verbose', False)
@@ -1718,6 +1789,39 @@ class SearchThread(threading.Thread):
                 'status': status
             })
 
+    def _write_domain_diagnostic(self, pst_name, folder_path, counter, meta, target_domains, found_domains):
+        """Записывает диагностические сведения по каждому письму в режиме поиска доменов."""
+        base_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(
+            os.path.abspath(__file__))
+        diagnostic_path = os.path.join(base_dir, 'domain_diagnostics.log')
+        chunks = self._collect_all_addresses_from_meta(meta)
+        extracted_domains = sorted({domain for chunk in chunks for domain in extract_domains_from_text(chunk)})
+        matched = sorted(set(extracted_domains).intersection(target_domains))
+        lines = [
+            '=' * 100,
+            f'Дата диагностики: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}',
+            f'PST: {pst_name}',
+            f'Папка: {folder_path}',
+            f'Порядковый номер письма в PST: {counter}',
+            f'Тема: {meta.get("subject", "")}',
+            f'Отправитель: {meta.get("sender_display", "")}',
+            f'Искомые домены: {sorted(target_domains)}',
+            'Исходные фрагменты адресов:',
+        ]
+        lines.extend(f'  [{i}] {chunk!r}' for i, chunk in enumerate(chunks, 1))
+        lines.extend([
+            f'Извлечённые домены: {extracted_domains}',
+            f'Совпавшие домены: {matched}',
+            f'Результат фильтра: {bool(found_domains)}',
+            '',
+        ])
+        try:
+            with self.domain_diagnostics_lock:
+                with open(diagnostic_path, 'a', encoding='utf-8') as f:
+                    f.write('\n'.join(lines))
+        except Exception as exc:
+            self.log(f'[!] Не удалось записать диагностику доменов: {exc}')
+
     def _collect_all_addresses_from_meta(self, meta):
         """Собирает все строки адресов (отправитель + заголовки + получатели) из метаданных письма."""
         chunks = [meta['sender_display']]
@@ -1860,7 +1964,7 @@ class SearchThread(threading.Thread):
             root = pst.get_root_folder()
             folder_created = False
 
-            def walk_folder(folder, counter):
+            def walk_folder(folder, counter, folder_path=""):
                 nonlocal total, found, skipped_dups, saved_atts_total, folder_created
                 if self.stop_event.is_set():
                     return counter
@@ -1887,6 +1991,10 @@ class SearchThread(threading.Thread):
 
                     elif mode == 'domains':
                         found_domains = self._extract_domains_from_meta(meta, target_domains_set)
+                        self._write_domain_diagnostic(
+                            pst_name, folder_path or '<корневая папка>', counter, meta,
+                            target_domains_set, found_domains
+                        )
                         if not found_domains:
                             continue
                         if date_range and not check_date_in_range(meta['sent'], meta['received'], date_range):
@@ -1940,7 +2048,9 @@ class SearchThread(threading.Thread):
                 for sub in folder.sub_folders:
                     if self.stop_event.is_set():
                         return counter
-                    counter = walk_folder(sub, counter)
+                    sub_name = safe_to_str(getattr(sub, "name", "")) or "<папка без имени>"
+                    sub_path = f"{folder_path}/{sub_name}" if folder_path else sub_name
+                    counter = walk_folder(sub, counter, sub_path)
                 return counter
 
             walk_folder(root, 0)
