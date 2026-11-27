@@ -516,9 +516,6 @@ def _extract_mapi_recipients_table(message, log_callback=None):
                             etype = entry.get_entry_type()
                         if etype not in (0x3001, 0x3002, 0x3003, 0x300B, 0x39FE):
                             continue
-                        # Не пытаемся безусловно преобразовывать значение в строку:
-                        # часть MAPI-записей имеет бинарный/иной тип, и libpff
-                        # закономерно сообщает об ошибке UTF-8 преобразования.
                         raw_value = None
                         try:
                             string_reader = getattr(entry, 'get_data_as_string', None)
@@ -554,8 +551,6 @@ def _extract_mapi_recipients_table(message, log_callback=None):
                         if value:
                             record_values[etype] = value
             except Exception:
-                # Ошибки отдельных MAPI-записей не должны засорять вывод:
-                # чтение альтернативных источников получателя продолжается ниже.
                 pass
 
             for attr in ('name', 'display_name'):
@@ -582,8 +577,6 @@ def _extract_mapi_recipients_table(message, log_callback=None):
             if MAPI_RECIPIENT_EMAIL_TAG in tags and not raw_email:
                 raw_email = tags[MAPI_RECIPIENT_EMAIL_TAG].strip()
 
-            # MAPI recipient record_set: PR_EMAIL_ADDRESS (0x3003),
-            # PR_SMTP_ADDRESS (0x39FE) / PR_SEARCH_KEY (0x300B).
             if not smtp_addr and '@' in record_values.get(0x39FE, ''):
                 smtp_addr = record_values[0x39FE]
             if not raw_email and '@' in record_values.get(0x3003, ''):
@@ -1451,6 +1444,7 @@ def generate_summary_report(output_base, records, pst_stats, mode, log_callback)
 
             if sorted_records:
                 ws_msgs.auto_filter.ref = f"A1:M{len(sorted_records) + 1}"
+
             col_widths_msgs = {
                 1: 6, 2: 28, 3: 20, 4: 20, 5: 30, 6: 32,
                 7: 38, 8: 25, 9: 12, 10: 35, 11: 18,
@@ -1599,7 +1593,6 @@ class SearchThread(threading.Thread):
     def __init__(self, params, log_queue, stop_event):
         super().__init__(daemon=True)
         self.params = params
-        self.domain_diagnostics_lock = threading.Lock()
         self.log_queue = log_queue
         self.stop_event = stop_event
         self.verbose = params.get('verbose', False)
@@ -1789,39 +1782,6 @@ class SearchThread(threading.Thread):
                 'status': status
             })
 
-    def _write_domain_diagnostic(self, pst_name, folder_path, counter, meta, target_domains, found_domains):
-        """Записывает диагностические сведения по каждому письму в режиме поиска доменов."""
-        base_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(
-            os.path.abspath(__file__))
-        diagnostic_path = os.path.join(base_dir, 'domain_diagnostics.log')
-        chunks = self._collect_all_addresses_from_meta(meta)
-        extracted_domains = sorted({domain for chunk in chunks for domain in extract_domains_from_text(chunk)})
-        matched = sorted(set(extracted_domains).intersection(target_domains))
-        lines = [
-            '=' * 100,
-            f'Дата диагностики: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}',
-            f'PST: {pst_name}',
-            f'Папка: {folder_path}',
-            f'Порядковый номер письма в PST: {counter}',
-            f'Тема: {meta.get("subject", "")}',
-            f'Отправитель: {meta.get("sender_display", "")}',
-            f'Искомые домены: {sorted(target_domains)}',
-            'Исходные фрагменты адресов:',
-        ]
-        lines.extend(f'  [{i}] {chunk!r}' for i, chunk in enumerate(chunks, 1))
-        lines.extend([
-            f'Извлечённые домены: {extracted_domains}',
-            f'Совпавшие домены: {matched}',
-            f'Результат фильтра: {bool(found_domains)}',
-            '',
-        ])
-        try:
-            with self.domain_diagnostics_lock:
-                with open(diagnostic_path, 'a', encoding='utf-8') as f:
-                    f.write('\n'.join(lines))
-        except Exception as exc:
-            self.log(f'[!] Не удалось записать диагностику доменов: {exc}')
-
     def _collect_all_addresses_from_meta(self, meta):
         """Собирает все строки адресов (отправитель + заголовки + получатели) из метаданных письма."""
         chunks = [meta['sender_display']]
@@ -1964,7 +1924,7 @@ class SearchThread(threading.Thread):
             root = pst.get_root_folder()
             folder_created = False
 
-            def walk_folder(folder, counter, folder_path=""):
+            def walk_folder(folder, counter):
                 nonlocal total, found, skipped_dups, saved_atts_total, folder_created
                 if self.stop_event.is_set():
                     return counter
@@ -1991,10 +1951,6 @@ class SearchThread(threading.Thread):
 
                     elif mode == 'domains':
                         found_domains = self._extract_domains_from_meta(meta, target_domains_set)
-                        self._write_domain_diagnostic(
-                            pst_name, folder_path or '<корневая папка>', counter, meta,
-                            target_domains_set, found_domains
-                        )
                         if not found_domains:
                             continue
                         if date_range and not check_date_in_range(meta['sent'], meta['received'], date_range):
@@ -2048,9 +2004,7 @@ class SearchThread(threading.Thread):
                 for sub in folder.sub_folders:
                     if self.stop_event.is_set():
                         return counter
-                    sub_name = safe_to_str(getattr(sub, "name", "")) or "<папка без имени>"
-                    sub_path = f"{folder_path}/{sub_name}" if folder_path else sub_name
-                    counter = walk_folder(sub, counter, sub_path)
+                    counter = walk_folder(sub, counter)
                 return counter
 
             walk_folder(root, 0)
