@@ -2043,9 +2043,9 @@ class SearchThread(threading.Thread):
 class PSTSearchApp(Tk):
     def __init__(self):
         super().__init__()
-        self.title("Поиск в PST-файлах (Прижимин Н.В.)")
-        self.geometry("780x660")
-        self.minsize(740, 560)
+        self.title("Поиск в файлах PST")
+        self.geometry("820x610")
+        self.minsize(780, 540)
         self.center_window()
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -2074,6 +2074,9 @@ class PSTSearchApp(Tk):
         self.domains_date_range_var = StringVar()
         self.emails_date_range_var = StringVar()
         self.phrases_date_range_var = StringVar()
+        self.domains_info_var = StringVar(value="Файл не выбран")
+        self.emails_info_var = StringVar(value="Файл не выбран")
+        self.phrases_info_var = StringVar(value="Файл не выбран")
         self.verbose_var = BooleanVar(value=False)
         self.deduplicate_var = BooleanVar(value=True)
         self.status_var = StringVar(value="Готов к работе")
@@ -2105,7 +2108,7 @@ class PSTSearchApp(Tk):
 
     def create_widgets(self):
         self.notebook = ttk.Notebook(self)
-        self.notebook.grid(row=0, column=0, padx=5, pady=5, sticky='nsew')
+        self.notebook.grid(row=0, column=0, padx=6, pady=(6, 4), sticky='nsew')
 
         self.frame_std = ttk.Frame(self.notebook)
         self.notebook.add(self.frame_std, text="Стандартный")
@@ -2124,264 +2127,260 @@ class PSTSearchApp(Tk):
         self.create_phrases_widgets()
 
         control_frame = ttk.Frame(self)
-        control_frame.grid(row=1, column=0, padx=5, pady=5, sticky='ew')
-        control_frame.columnconfigure(6, weight=1)
+        control_frame.grid(row=1, column=0, padx=6, pady=4, sticky='ew')
+        control_frame.columnconfigure(4, weight=1)
 
-        ttk.Button(control_frame, text="Загрузить настройки", command=self.load_config).grid(row=0, column=0, padx=2)
-        ttk.Button(control_frame, text="Сохранить настройки", command=self.save_config).grid(row=0, column=1, padx=2)
+        left_btns = ttk.Frame(control_frame)
+        left_btns.grid(row=0, column=0, sticky=W)
+        ttk.Button(left_btns, text="Загрузить настройки", command=self.load_config).pack(side=LEFT, padx=(0, 4))
+        ttk.Button(left_btns, text="Сохранить настройки", command=self.save_config).pack(side=LEFT, padx=(0, 8))
+
         ttk.Checkbutton(control_frame, text="Пропускать дубликаты", variable=self.deduplicate_var).grid(
-            row=0, column=2, padx=5
+            row=0, column=1, padx=4, sticky=W
         )
-        ttk.Checkbutton(control_frame, text="Подробный лог", variable=self.verbose_var).grid(row=0, column=3, padx=5)
-        ttk.Button(control_frame, text="Запуск", command=self.start_search).grid(row=0, column=4, padx=2)
-        ttk.Button(control_frame, text="Стоп", command=self.stop_search).grid(row=0, column=5, padx=2)
-        ttk.Button(control_frame, text="Показать лог", command=self.show_log).grid(row=0, column=6, padx=2, sticky='e')
+        ttk.Checkbutton(control_frame, text="Подробный лог", variable=self.verbose_var).grid(
+            row=0, column=2, padx=4, sticky=W
+        )
 
-        status_bar = ttk.Label(self, textvariable=self.status_var, relief=SUNKEN, anchor=W, padding=(5, 2))
-        status_bar.grid(row=2, column=0, sticky='ew', padx=5, pady=(0, 5))
+        right_btns = ttk.Frame(control_frame)
+        right_btns.grid(row=0, column=5, sticky=E)
+        ttk.Button(right_btns, text="Запуск", width=9, command=self.start_search).pack(side=LEFT, padx=(4, 4))
+        ttk.Button(right_btns, text="Стоп", width=8, command=self.stop_search).pack(side=LEFT, padx=(0, 4))
+        ttk.Button(right_btns, text="Журнал", width=9, command=self.show_log).pack(side=LEFT)
+
+        status_bar = ttk.Label(self, textvariable=self.status_var, relief=SUNKEN, anchor=W, padding=(6, 3))
+        status_bar.grid(row=2, column=0, sticky='ew', padx=6, pady=(0, 6))
 
         self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_change)
 
-    def create_standard_widgets(self):
-        frame = self.frame_std
-        frame.columnconfigure(0, weight=0)
+    def _create_common_source_rows(self, frame):
+        """Создаёт верхние строки выбора PST-источника и выходной папки с единой шириной полей."""
+        frame.columnconfigure(0, weight=0, minsize=225)
         frame.columnconfigure(1, weight=1)
-        frame.columnconfigure(2, weight=0)
+        frame.columnconfigure(2, weight=0, minsize=142)
 
-        row = 0
-        ttk.Label(frame, text="PST источник (файл или папка):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        ttk.Label(frame, text="PST источник (файл или папка):").grid(row=0, column=0, sticky=W, padx=8, pady=(8, 3))
         source_entry = ttk.Entry(frame, textvariable=self.source_var)
-        source_entry.grid(row=row, column=1, padx=5, pady=2, sticky='ew')
+        source_entry.grid(row=0, column=1, padx=4, pady=(8, 3), sticky='ew')
         source_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.source_var))
-        btn_frame = ttk.Frame(frame)
-        btn_frame.grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
-        ttk.Button(
-            btn_frame, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
-        ).pack(side=LEFT, padx=1)
-        ttk.Button(btn_frame, text="Папка", command=lambda: self.browse_folder(self.source_var)).pack(side=LEFT, padx=1)
-        row += 1
 
-        ttk.Label(frame, text="Выходная папка:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        src_btns = ttk.Frame(frame)
+        src_btns.grid(row=0, column=2, padx=(2, 8), pady=(8, 3), sticky='ew')
+        src_btns.columnconfigure(0, weight=1)
+        src_btns.columnconfigure(1, weight=1)
+        ttk.Button(
+            src_btns, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
+        ).grid(row=0, column=0, padx=(0, 2), sticky='ew')
+        ttk.Button(src_btns, text="Папка", command=lambda: self.browse_folder(self.source_var)).grid(
+            row=0, column=1, padx=(2, 0), sticky='ew'
+        )
+
+        ttk.Label(frame, text="Выходная папка:").grid(row=1, column=0, sticky=W, padx=8, pady=3)
         out_entry = ttk.Entry(frame, textvariable=self.output_dir_var)
-        out_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
+        out_entry.grid(row=1, column=1, padx=4, pady=3, sticky='ew')
         out_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.output_dir_var))
         ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(
-            row=row, column=2, padx=(0, 5), pady=2, sticky='e'
+            row=1, column=2, padx=(2, 8), pady=3, sticky='ew'
+        )
+        return 2
+
+    def create_standard_widgets(self):
+        frame = self.frame_std
+        row = self._create_common_source_rows(frame)
+
+        ttk.Separator(frame, orient=HORIZONTAL).grid(row=row, column=0, columnspan=3, sticky='ew', padx=8, pady=6)
+        row += 1
+
+        ttk.Label(frame, text="Фильтры (поиск подстроки, регистронезависимо):", font=('', 9, 'bold')).grid(
+            row=row, column=0, columnspan=3, sticky=W, padx=8, pady=(0, 4)
         )
         row += 1
 
-        ttk.Label(frame, text="Фильтры (поиск подстроки, регистронезависимо):", font=('', 10, 'bold')).grid(
-            row=row, column=0, columnspan=3, sticky=W, padx=5, pady=5
-        )
+        ttk.Label(frame, text="Отправитель:").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        ttk.Entry(frame, textvariable=self.sender_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
         row += 1
 
-        ttk.Label(frame, text="Отправитель:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.sender_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
-                                                            pady=2)
+        ttk.Label(frame, text="Получатель:").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        ttk.Entry(frame, textvariable=self.recipient_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
         row += 1
 
-        ttk.Label(frame, text="Получатель:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.recipient_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
-                                                               pady=2)
-        row += 1
-
-        ttk.Label(frame, text="Условие (если заполнены оба):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
+        ttk.Label(frame, text="Условие (если заполнены оба):").grid(row=row, column=0, sticky=W, padx=8, pady=3)
         sr_mode_frame = ttk.Frame(frame)
-        sr_mode_frame.grid(row=row, column=1, columnspan=2, sticky=W, padx=5, pady=2)
+        sr_mode_frame.grid(row=row, column=1, columnspan=2, sticky=W, padx=(4, 8), pady=3)
         ttk.Radiobutton(
             sr_mode_frame, text="Отправитель ИЛИ получатель",
             variable=self.sender_recipient_mode_var, value="or"
-        ).pack(side=LEFT, padx=(0, 15))
+        ).pack(side=LEFT, padx=(0, 16))
         ttk.Radiobutton(
             sr_mode_frame, text="И отправитель, И получатель",
             variable=self.sender_recipient_mode_var, value="and"
         ).pack(side=LEFT)
         row += 1
 
-        ttk.Label(frame, text="Тема:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.subject_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5,
-                                                             pady=2)
+        ttk.Label(frame, text="Тема:").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        ttk.Entry(frame, textvariable=self.subject_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
         row += 1
 
-        ttk.Label(frame, text="Тело письма:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.body_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=5, pady=2)
+        ttk.Label(frame, text="Тело письма:").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        ttk.Entry(frame, textvariable=self.body_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
         row += 1
 
-        ttk.Label(frame, text="Диапазоны дат (YYYY-MM-DD HH:MM:SS или YYYY-MM-DD):", font=('', 10, 'bold')).grid(
-            row=row, column=0, columnspan=3, sticky=W, padx=5, pady=5
+        ttk.Separator(frame, orient=HORIZONTAL).grid(row=row, column=0, columnspan=3, sticky='ew', padx=8, pady=6)
+        row += 1
+
+        ttk.Label(frame, text="Диапазоны дат (YYYY-MM-DD HH:MM:SS или YYYY-MM-DD):", font=('', 9, 'bold')).grid(
+            row=row, column=0, columnspan=3, sticky=W, padx=8, pady=(0, 4)
         )
         row += 1
 
-        ttk.Label(frame, text="Отправлено после:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.sent_after_var).grid(row=row, column=1, sticky='ew', padx=5, pady=2)
-        row += 1
-        ttk.Label(frame, text="Отправлено до:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.sent_before_var).grid(row=row, column=1, sticky='ew', padx=5, pady=2)
-        row += 1
-        ttk.Label(frame, text="Получено после:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.received_after_var).grid(row=row, column=1, sticky='ew', padx=5, pady=2)
-        row += 1
-        ttk.Label(frame, text="Получено до:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.received_before_var).grid(row=row, column=1, sticky='ew', padx=5, pady=2)
+        ttk.Label(frame, text="Отправлено (после / до):").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        sent_dt_box = ttk.Frame(frame)
+        sent_dt_box.grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
+        sent_dt_box.columnconfigure(0, weight=1)
+        sent_dt_box.columnconfigure(2, weight=1)
+        ttk.Entry(sent_dt_box, textvariable=self.sent_after_var).grid(row=0, column=0, sticky='ew')
+        ttk.Label(sent_dt_box, text="—").grid(row=0, column=1, padx=6)
+        ttk.Entry(sent_dt_box, textvariable=self.sent_before_var).grid(row=0, column=2, sticky='ew')
         row += 1
 
-        ttk.Label(frame, text="Диапазоны часов (HH-HH, например 8-17):", font=('', 10, 'bold')).grid(
-            row=row, column=0, columnspan=3, sticky=W, padx=5, pady=5
+        ttk.Label(frame, text="Получено (после / до):").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        recv_dt_box = ttk.Frame(frame)
+        recv_dt_box.grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
+        recv_dt_box.columnconfigure(0, weight=1)
+        recv_dt_box.columnconfigure(2, weight=1)
+        ttk.Entry(recv_dt_box, textvariable=self.received_after_var).grid(row=0, column=0, sticky='ew')
+        ttk.Label(recv_dt_box, text="—").grid(row=0, column=1, padx=6)
+        ttk.Entry(recv_dt_box, textvariable=self.received_before_var).grid(row=0, column=2, sticky='ew')
+        row += 1
+
+        ttk.Label(frame, text="Диапазоны часов (HH-HH, например 8-17):", font=('', 9, 'bold')).grid(
+            row=row, column=0, columnspan=3, sticky=W, padx=8, pady=(6, 4)
         )
         row += 1
 
-        ttk.Label(frame, text="Время отправки:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.sent_time_var).grid(row=row, column=1, sticky='ew', padx=5, pady=2)
-        row += 1
-        ttk.Label(frame, text="Время получения:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        ttk.Entry(frame, textvariable=self.received_time_var).grid(row=row, column=1, sticky='ew', padx=5, pady=2)
+        ttk.Label(frame, text="Часы (отправка / получение):").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        time_box = ttk.Frame(frame)
+        time_box.grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
+        time_box.columnconfigure(0, weight=1)
+        time_box.columnconfigure(2, weight=1)
+        ttk.Entry(time_box, textvariable=self.sent_time_var).grid(row=0, column=0, sticky='ew')
+        ttk.Label(time_box, text="/").grid(row=0, column=1, padx=6)
+        ttk.Entry(time_box, textvariable=self.received_time_var).grid(row=0, column=2, sticky='ew')
         row += 1
 
+        frame.grid_rowconfigure(row, weight=1)
+
+    def _create_list_tab_widgets(self, frame, file_label, file_var, date_var, info_var, list_kind, format_hint):
+        """Создаёт унифицированную вкладку поиска по файлу списка (домены / email / фразы) с предпросмотром."""
+        row = self._create_common_source_rows(frame)
+
+        ttk.Label(frame, text=file_label).grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        list_entry = ttk.Entry(frame, textvariable=file_var)
+        list_entry.grid(row=row, column=1, padx=4, pady=3, sticky='ew')
+        list_entry.bind("<FocusOut>", lambda e, v=file_var, iv=info_var, k=list_kind: self._on_list_entry_focus_out(v, iv, k))
+        ttk.Button(
+            frame, text="Обзор",
+            command=lambda v=file_var, iv=info_var, k=list_kind: self.browse_list_file(v, iv, k)
+        ).grid(row=row, column=2, padx=(2, 8), pady=3, sticky='ew')
+        row += 1
+
+        ttk.Label(frame, text="Диапазон дат (опционально):").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        ttk.Entry(frame, textvariable=date_var).grid(row=row, column=1, sticky='ew', padx=4, pady=3)
+        ttk.Label(frame, text="ДД-ММ-ГГГГ:ДД-ММ-ГГГГ", foreground="#555555").grid(
+            row=row, column=2, padx=(2, 8), pady=3, sticky=W
+        )
+        row += 1
+
+        ttk.Separator(frame, orient=HORIZONTAL).grid(row=row, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
+        row += 1
+
+        info_group = ttk.LabelFrame(frame, text="Сводка по файлу критериев", padding=(10, 8))
+        info_group.grid(row=row, column=0, columnspan=3, sticky='nsew', padx=8, pady=(0, 8))
+        info_group.columnconfigure(0, weight=1)
+
+        ttk.Label(info_group, textvariable=info_var, justify=LEFT, wraplength=740).grid(
+            row=0, column=0, sticky='nw', pady=(0, 6)
+        )
+        ttk.Label(info_group, text=format_hint, foreground="#555555", justify=LEFT, wraplength=740).grid(
+            row=1, column=0, sticky='nw'
+        )
         frame.grid_rowconfigure(row, weight=1)
 
     def create_domains_widgets(self):
-        frame = self.frame_dom
-        frame.columnconfigure(0, weight=0)
-        frame.columnconfigure(1, weight=1)
-        frame.columnconfigure(2, weight=0)
-
-        row = 0
-        ttk.Label(frame, text="PST источник (файл или папка):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        source_entry = ttk.Entry(frame, textvariable=self.source_var)
-        source_entry.grid(row=row, column=1, padx=5, pady=2, sticky='ew')
-        source_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.source_var))
-        btn_frame = ttk.Frame(frame)
-        btn_frame.grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
-        ttk.Button(
-            btn_frame, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
-        ).pack(side=LEFT, padx=1)
-        ttk.Button(btn_frame, text="Папка", command=lambda: self.browse_folder(self.source_var)).pack(side=LEFT, padx=1)
-        row += 1
-
-        ttk.Label(frame, text="Выходная папка:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        out_entry = ttk.Entry(frame, textvariable=self.output_dir_var)
-        out_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
-        out_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.output_dir_var))
-        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(
-            row=row, column=2, padx=(0, 5), pady=2, sticky='e'
+        self._create_list_tab_widgets(
+            self.frame_dom,
+            file_label="Файл с доменами (.txt):",
+            file_var=self.domains_file_var,
+            date_var=self.domains_date_range_var,
+            info_var=self.domains_info_var,
+            list_kind="domains",
+            format_hint="Формат файла: по одному домену на строку (например: tplusgroup.ru или @tplusgroup.ru), кодировка UTF-8."
         )
-        row += 1
-
-        ttk.Label(frame, text="Файл с доменами:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        domains_entry = ttk.Entry(frame, textvariable=self.domains_file_var)
-        domains_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
-        domains_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.domains_file_var))
-        ttk.Button(
-            frame, text="Обзор",
-            command=lambda: self.browse_file(self.domains_file_var, [("Text files", "*.txt"), ("All files", "*.*")])
-        ).grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
-        row += 1
-
-        ttk.Label(frame, text="Диапазон дат (ДД-ММ-ГГГГ:ДД-ММ-ГГГГ, опционально):").grid(
-            row=row, column=0, sticky=W, padx=5, pady=2
-        )
-        ttk.Entry(frame, textvariable=self.domains_date_range_var).grid(
-            row=row, column=1, columnspan=2, sticky='ew', padx=5, pady=2
-        )
-        row += 1
-
-        frame.grid_rowconfigure(row, weight=1)
 
     def create_emails_widgets(self):
-        frame = self.frame_eml
-        frame.columnconfigure(0, weight=0)
-        frame.columnconfigure(1, weight=1)
-        frame.columnconfigure(2, weight=0)
-
-        row = 0
-        ttk.Label(frame, text="PST источник (файл или папка):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        source_entry = ttk.Entry(frame, textvariable=self.source_var)
-        source_entry.grid(row=row, column=1, padx=5, pady=2, sticky='ew')
-        source_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.source_var))
-        btn_frame = ttk.Frame(frame)
-        btn_frame.grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
-        ttk.Button(
-            btn_frame, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
-        ).pack(side=LEFT, padx=1)
-        ttk.Button(btn_frame, text="Папка", command=lambda: self.browse_folder(self.source_var)).pack(side=LEFT, padx=1)
-        row += 1
-
-        ttk.Label(frame, text="Выходная папка:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        out_entry = ttk.Entry(frame, textvariable=self.output_dir_var)
-        out_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
-        out_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.output_dir_var))
-        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(
-            row=row, column=2, padx=(0, 5), pady=2, sticky='e'
+        self._create_list_tab_widgets(
+            self.frame_eml,
+            file_label="Файл с email-адресами (.txt):",
+            file_var=self.emails_file_var,
+            date_var=self.emails_date_range_var,
+            info_var=self.emails_info_var,
+            list_kind="emails",
+            format_hint="Формат файла: по одному email-адресу на строку (например: ivanov@company.ru), кодировка UTF-8."
         )
-        row += 1
-
-        ttk.Label(frame, text="Файл с email-адресами:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        emails_entry = ttk.Entry(frame, textvariable=self.emails_file_var)
-        emails_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
-        emails_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.emails_file_var))
-        ttk.Button(
-            frame, text="Обзор",
-            command=lambda: self.browse_file(self.emails_file_var, [("Text files", "*.txt"), ("All files", "*.*")])
-        ).grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
-        row += 1
-
-        ttk.Label(frame, text="Диапазон дат (ДД-ММ-ГГГГ:ДД-ММ-ГГГГ, опционально):").grid(
-            row=row, column=0, sticky=W, padx=5, pady=2
-        )
-        ttk.Entry(frame, textvariable=self.emails_date_range_var).grid(
-            row=row, column=1, columnspan=2, sticky='ew', padx=5, pady=2
-        )
-        row += 1
-
-        frame.grid_rowconfigure(row, weight=1)
 
     def create_phrases_widgets(self):
-        frame = self.frame_phr
-        frame.columnconfigure(0, weight=0)
-        frame.columnconfigure(1, weight=1)
-        frame.columnconfigure(2, weight=0)
-
-        row = 0
-        ttk.Label(frame, text="PST источник (файл или папка):").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        source_entry = ttk.Entry(frame, textvariable=self.source_var)
-        source_entry.grid(row=row, column=1, padx=5, pady=2, sticky='ew')
-        source_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.source_var))
-        btn_frame = ttk.Frame(frame)
-        btn_frame.grid(row=row, column=2, padx=5, pady=2, sticky='e')
-        ttk.Button(
-            btn_frame, text="Файл", command=lambda: self.browse_file(self.source_var, [("PST files", "*.pst")])
-        ).pack(side=LEFT, padx=1)
-        ttk.Button(btn_frame, text="Папка", command=lambda: self.browse_folder(self.source_var)).pack(side=LEFT, padx=1)
-        row += 1
-
-        ttk.Label(frame, text="Выходная папка:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        out_entry = ttk.Entry(frame, textvariable=self.output_dir_var)
-        out_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
-        out_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.output_dir_var))
-        ttk.Button(frame, text="Обзор", command=lambda: self.browse_folder(self.output_dir_var)).grid(
-            row=row, column=2, padx=(0, 5), pady=2, sticky='e'
+        self._create_list_tab_widgets(
+            self.frame_phr,
+            file_label="Файл с фразами (.txt):",
+            file_var=self.phrases_file_var,
+            date_var=self.phrases_date_range_var,
+            info_var=self.phrases_info_var,
+            list_kind="phrases",
+            format_hint="Формат файла: по одной фразе или ключевому слову на строку (поиск подстроки без учёта регистра), кодировка UTF-8."
         )
-        row += 1
 
-        ttk.Label(frame, text="Файл с фразами:").grid(row=row, column=0, sticky=W, padx=5, pady=2)
-        phrases_entry = ttk.Entry(frame, textvariable=self.phrases_file_var)
-        phrases_entry.grid(row=row, column=1, padx=(5, 0), pady=2, sticky='ew')
-        phrases_entry.bind("<FocusOut>", lambda e: self.normalize_entry_var(self.phrases_file_var))
-        ttk.Button(
-            frame, text="Обзор",
-            command=lambda: self.browse_file(self.phrases_file_var, [("Text files", "*.txt"), ("All files", "*.*")])
-        ).grid(row=row, column=2, padx=(0, 5), pady=2, sticky='e')
-        row += 1
+    def _update_list_file_preview(self, file_var, info_var, list_kind):
+        """Обновляет сводку и предпросмотр загруженного файла доменов / email-адресов / фраз."""
+        raw_path = file_var.get().strip()
+        if not raw_path:
+            info_var.set("Файл не выбран.")
+            return
+        path = normalize_path(raw_path)
+        if not os.path.isfile(path):
+            info_var.set(f"Файл не найден: {path}")
+            return
+        try:
+            with open(path, 'r', encoding='utf-8-sig') as f:
+                lines = [line.strip() for line in f if line.strip()]
+            if list_kind == "domains":
+                items = list(dict.fromkeys(normalize_domain(x) for x in lines if normalize_domain(x)))
+                noun = "уникальных доменов"
+            elif list_kind == "emails":
+                items = list(dict.fromkeys(normalize_email(x) for x in lines if normalize_email(x)))
+                noun = "уникальных email-адресов"
+            else:
+                items = list(dict.fromkeys(x.lower() for x in lines if x))
+                noun = "уникальных фраз"
 
-        ttk.Label(frame, text="Диапазон дат (ДД-ММ-ГГГГ:ДД-ММ-ГГГГ, опционально):").grid(
-            row=row, column=0, sticky=W, padx=5, pady=2
-        )
-        ttk.Entry(frame, textvariable=self.phrases_date_range_var).grid(
-            row=row, column=1, columnspan=2, sticky='ew', padx=5, pady=2
-        )
-        row += 1
+            if not items:
+                info_var.set("Файл пуст (не найдено ни одной непустой строки).")
+                return
+            sample = ", ".join(items[:8])
+            if len(items) > 8:
+                sample += f" … (и ещё {len(items) - 8})"
+            info_var.set(f"Загружено {noun}: {len(items)}\nПримеры: {sample}")
+        except Exception as e:
+            info_var.set(f"Ошибка чтения файла: {e}")
 
-        frame.grid_rowconfigure(row, weight=1)
+    def _on_list_entry_focus_out(self, file_var, info_var, list_kind):
+        self.normalize_entry_var(file_var)
+        self._update_list_file_preview(file_var, info_var, list_kind)
+
+    def browse_list_file(self, file_var, info_var, list_kind):
+        filename = filedialog.askopenfilename(filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+        if filename:
+            file_var.set(normalize_path(filename))
+            self._update_list_file_preview(file_var, info_var, list_kind)
 
     def normalize_entry_var(self, var):
         current = var.get().strip()
@@ -2655,6 +2654,10 @@ class PSTSearchApp(Tk):
             self.phrases_date_range_var.set(config.get('phrases_date_range', legacy_dr))
             self.verbose_var.set(config.get('verbose', False))
             self.deduplicate_var.set(config.get('deduplicate', True))
+
+            self._update_list_file_preview(self.domains_file_var, self.domains_info_var, "domains")
+            self._update_list_file_preview(self.emails_file_var, self.emails_info_var, "emails")
+            self._update_list_file_preview(self.phrases_file_var, self.phrases_info_var, "phrases")
 
             if saved_mode == 'standard':
                 self.notebook.select(0)
