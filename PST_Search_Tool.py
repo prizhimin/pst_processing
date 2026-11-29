@@ -750,18 +750,31 @@ def format_datetime_gmt3(dt):
     return dt_gmt3.strftime('%Y-%m-%d %H:%M:%S (GMT+3)')
 
 
-def parse_datetime(dt_str):
-    """Преобразует строку в datetime с учетом GMT+3 (для стандартного режима)."""
-    try:
-        for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d', '%d.%m.%Y', '%d.%m.%Y %H:%M:%S'):
-            try:
-                dt = datetime.strptime(dt_str.strip(), fmt)
-                return dt.replace(tzinfo=GMT3)
-            except ValueError:
-                continue
+def parse_datetime(dt_str, end_of_day=False):
+    """
+    Преобразует строку в datetime с учетом GMT+3.
+    Поддерживает YYYY-MM-DD HH:MM:SS, YYYY-MM-DD, DD.MM.YYYY, DD.MM.YYYY HH:MM:SS, DD-MM-YYYY.
+    Если время не указано и end_of_day=True, устанавливает 23:59:59.
+    """
+    if not dt_str or not str(dt_str).strip():
         return None
-    except ValueError:
-        return None
+    s = str(dt_str).strip()
+    for fmt, has_time in (
+        ('%Y-%m-%d %H:%M:%S', True),
+        ('%Y-%m-%d', False),
+        ('%d.%m.%Y %H:%M:%S', True),
+        ('%d.%m.%Y', False),
+        ('%d-%m-%Y %H:%M:%S', True),
+        ('%d-%m-%Y', False),
+    ):
+        try:
+            dt = datetime.strptime(s, fmt)
+            if not has_time and end_of_day:
+                dt = dt.replace(hour=23, minute=59, second=59)
+            return dt.replace(tzinfo=GMT3)
+        except ValueError:
+            continue
+    return None
 
 
 def parse_time_range(time_str):
@@ -775,22 +788,29 @@ def parse_time_range(time_str):
         return None
 
 
-def parse_date_range(date_range_str):
+def build_date_bounds(after_str, before_str):
     """
-    Парсит строку вида "дд-мм-гггг:дд-мм-гггг".
-    Возвращает кортеж (start_datetime, end_datetime) с временем 00:00:00 и 23:59:59 в GMT+3.
+    Формирует кортеж границ дат (start_dt, end_dt) из двух строковых полей (после / до).
+    Если оба поля пусты, возвращает None.
     """
-    try:
-        start_str, end_str = date_range_str.split(':')
-        start_date = datetime.strptime(start_str.strip(), '%d-%m-%Y')
-        end_date = datetime.strptime(end_str.strip(), '%d-%m-%Y')
-        start_dt = datetime(start_date.year, start_date.month, start_date.day, 0, 0, 0, tzinfo=GMT3)
-        end_dt = datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59, tzinfo=GMT3)
-        if start_dt > end_dt:
-            raise ValueError("Дата начала больше даты окончания")
-        return start_dt, end_dt
-    except Exception as e:
-        raise ValueError(f"Неверный формат диапазона дат (ожидается ДД-ММ-ГГГГ:ДД-ММ-ГГГГ): {e}")
+    after_s = (after_str or '').strip()
+    before_s = (before_str or '').strip()
+    if not after_s and not before_s:
+        return None
+
+    start_dt = None
+    end_dt = None
+    if after_s:
+        start_dt = parse_datetime(after_s, end_of_day=False)
+        if not start_dt:
+            raise ValueError(f"Неверный формат начальной даты: '{after_s}'")
+    if before_s:
+        end_dt = parse_datetime(before_s, end_of_day=True)
+        if not end_dt:
+            raise ValueError(f"Неверный формат конечной даты: '{before_s}'")
+    if start_dt and end_dt and start_dt > end_dt:
+        raise ValueError("Дата начала ('после') больше даты окончания ('до')")
+    return (start_dt, end_dt)
 
 
 def get_relative_path(full_path, base_folder):
@@ -1305,18 +1325,26 @@ def save_message_as_txt(message, output_dir, msg_num, pst_name, pst_rel_path,
 
 def check_date_in_range(sent, received, date_range):
     """
-    Проверяет попадание письма в диапазон дат (start, end).
-    Если присутствуют обе даты — проверяет обе. Если только одна — проверяет доступную.
+    Проверяет попадание письма в диапазон дат (start, end), где любая из границ может быть None.
+    Если присутствуют обе даты (sent и received) — проверяет обе. Если только одна — проверяет доступную.
     """
     if not date_range:
         return True
     start, end = date_range
+    if start is None and end is None:
+        return True
     if sent is None and received is None:
         return False
-    if sent is not None and not (start <= sent <= end):
-        return False
-    if received is not None and not (start <= received <= end):
-        return False
+    if sent is not None:
+        if start is not None and sent < start:
+            return False
+        if end is not None and sent > end:
+            return False
+    if received is not None:
+        if start is not None and received < start:
+            return False
+        if end is not None and received > end:
+            return False
     return True
 
 
@@ -2071,9 +2099,12 @@ class PSTSearchApp(Tk):
         self.domains_file_var = StringVar()
         self.emails_file_var = StringVar()
         self.phrases_file_var = StringVar()
-        self.domains_date_range_var = StringVar()
-        self.emails_date_range_var = StringVar()
-        self.phrases_date_range_var = StringVar()
+        self.domains_date_after_var = StringVar()
+        self.domains_date_before_var = StringVar()
+        self.emails_date_after_var = StringVar()
+        self.emails_date_before_var = StringVar()
+        self.phrases_date_after_var = StringVar()
+        self.phrases_date_before_var = StringVar()
         self.domains_info_var = StringVar(value="Файл не выбран")
         self.emails_info_var = StringVar(value="Файл не выбран")
         self.phrases_info_var = StringVar(value="Файл не выбран")
@@ -2197,11 +2228,15 @@ class PSTSearchApp(Tk):
         row += 1
 
         ttk.Label(frame, text="Отправитель:").grid(row=row, column=0, sticky=W, padx=8, pady=3)
-        ttk.Entry(frame, textvariable=self.sender_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
+        ttk.Entry(frame, textvariable=self.sender_var).grid(
+            row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3
+        )
         row += 1
 
         ttk.Label(frame, text="Получатель:").grid(row=row, column=0, sticky=W, padx=8, pady=3)
-        ttk.Entry(frame, textvariable=self.recipient_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
+        ttk.Entry(frame, textvariable=self.recipient_var).grid(
+            row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3
+        )
         row += 1
 
         ttk.Label(frame, text="Условие (если заполнены оба):").grid(row=row, column=0, sticky=W, padx=8, pady=3)
@@ -2218,11 +2253,15 @@ class PSTSearchApp(Tk):
         row += 1
 
         ttk.Label(frame, text="Тема:").grid(row=row, column=0, sticky=W, padx=8, pady=3)
-        ttk.Entry(frame, textvariable=self.subject_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
+        ttk.Entry(frame, textvariable=self.subject_var).grid(
+            row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3
+        )
         row += 1
 
         ttk.Label(frame, text="Тело письма:").grid(row=row, column=0, sticky=W, padx=8, pady=3)
-        ttk.Entry(frame, textvariable=self.body_var).grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
+        ttk.Entry(frame, textvariable=self.body_var).grid(
+            row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3
+        )
         row += 1
 
         ttk.Separator(frame, orient=HORIZONTAL).grid(row=row, column=0, columnspan=3, sticky='ew', padx=8, pady=6)
@@ -2270,25 +2309,42 @@ class PSTSearchApp(Tk):
 
         frame.grid_rowconfigure(row, weight=1)
 
-    def _create_list_tab_widgets(self, frame, file_label, file_var, date_var, info_var, list_kind, format_hint):
-        """Создаёт унифицированную вкладку поиска по файлу списка (домены / email / фразы) с предпросмотром."""
+    def _create_list_tab_widgets(
+        self, frame, file_label, file_var, date_after_var, date_before_var, info_var, list_kind, format_hint
+    ):
+        """Создаёт унифицированную вкладку поиска по файлу списка с двумя полями дат и предпросмотром."""
         row = self._create_common_source_rows(frame)
 
         ttk.Label(frame, text=file_label).grid(row=row, column=0, sticky=W, padx=8, pady=3)
         list_entry = ttk.Entry(frame, textvariable=file_var)
         list_entry.grid(row=row, column=1, padx=4, pady=3, sticky='ew')
-        list_entry.bind("<FocusOut>", lambda e, v=file_var, iv=info_var, k=list_kind: self._on_list_entry_focus_out(v, iv, k))
+        list_entry.bind(
+            "<FocusOut>", lambda e, v=file_var, iv=info_var, k=list_kind: self._on_list_entry_focus_out(v, iv, k)
+        )
         ttk.Button(
             frame, text="Обзор",
             command=lambda v=file_var, iv=info_var, k=list_kind: self.browse_list_file(v, iv, k)
         ).grid(row=row, column=2, padx=(2, 8), pady=3, sticky='ew')
         row += 1
 
-        ttk.Label(frame, text="Диапазон дат (опционально):").grid(row=row, column=0, sticky=W, padx=8, pady=3)
-        ttk.Entry(frame, textvariable=date_var).grid(row=row, column=1, sticky='ew', padx=4, pady=3)
-        ttk.Label(frame, text="ДД-ММ-ГГГГ:ДД-ММ-ГГГГ", foreground="#555555").grid(
-            row=row, column=2, padx=(2, 8), pady=3, sticky=W
-        )
+        ttk.Separator(frame, orient=HORIZONTAL).grid(row=row, column=0, columnspan=3, sticky='ew', padx=8, pady=6)
+        row += 1
+
+        ttk.Label(
+            frame,
+            text="Диапазон дат, опционально (YYYY-MM-DD HH:MM:SS или YYYY-MM-DD):",
+            font=('', 9, 'bold')
+        ).grid(row=row, column=0, columnspan=3, sticky=W, padx=8, pady=(0, 4))
+        row += 1
+
+        ttk.Label(frame, text="Дата (после / до):").grid(row=row, column=0, sticky=W, padx=8, pady=3)
+        dt_box = ttk.Frame(frame)
+        dt_box.grid(row=row, column=1, columnspan=2, sticky='ew', padx=(4, 8), pady=3)
+        dt_box.columnconfigure(0, weight=1)
+        dt_box.columnconfigure(2, weight=1)
+        ttk.Entry(dt_box, textvariable=date_after_var).grid(row=0, column=0, sticky='ew')
+        ttk.Label(dt_box, text="—").grid(row=0, column=1, padx=6)
+        ttk.Entry(dt_box, textvariable=date_before_var).grid(row=0, column=2, sticky='ew')
         row += 1
 
         ttk.Separator(frame, orient=HORIZONTAL).grid(row=row, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
@@ -2311,7 +2367,8 @@ class PSTSearchApp(Tk):
             self.frame_dom,
             file_label="Файл с доменами (.txt):",
             file_var=self.domains_file_var,
-            date_var=self.domains_date_range_var,
+            date_after_var=self.domains_date_after_var,
+            date_before_var=self.domains_date_before_var,
             info_var=self.domains_info_var,
             list_kind="domains",
             format_hint="Формат файла: по одному домену на строку (например: tplusgroup.ru или @tplusgroup.ru), кодировка UTF-8."
@@ -2322,7 +2379,8 @@ class PSTSearchApp(Tk):
             self.frame_eml,
             file_label="Файл с email-адресами (.txt):",
             file_var=self.emails_file_var,
-            date_var=self.emails_date_range_var,
+            date_after_var=self.emails_date_after_var,
+            date_before_var=self.emails_date_before_var,
             info_var=self.emails_info_var,
             list_kind="emails",
             format_hint="Формат файла: по одному email-адресу на строку (например: ivanov@company.ru), кодировка UTF-8."
@@ -2333,7 +2391,8 @@ class PSTSearchApp(Tk):
             self.frame_phr,
             file_label="Файл с фразами (.txt):",
             file_var=self.phrases_file_var,
-            date_var=self.phrases_date_range_var,
+            date_after_var=self.phrases_date_after_var,
+            date_before_var=self.phrases_date_before_var,
             info_var=self.phrases_info_var,
             list_kind="phrases",
             format_hint="Формат файла: по одной фразе или ключевому слову на строку (поиск подстроки без учёта регистра), кодировка UTF-8."
@@ -2480,22 +2539,22 @@ class PSTSearchApp(Tk):
                     filters['body'] = self.body_var.get().strip()
 
                 if self.sent_after_var.get().strip():
-                    dt = parse_datetime(self.sent_after_var.get())
+                    dt = parse_datetime(self.sent_after_var.get(), end_of_day=False)
                     if not dt:
                         raise ValueError("Неверный формат даты 'отправлено после'")
                     filters['sent_after'] = dt
                 if self.sent_before_var.get().strip():
-                    dt = parse_datetime(self.sent_before_var.get())
+                    dt = parse_datetime(self.sent_before_var.get(), end_of_day=True)
                     if not dt:
                         raise ValueError("Неверный формат даты 'отправлено до'")
                     filters['sent_before'] = dt
                 if self.received_after_var.get().strip():
-                    dt = parse_datetime(self.received_after_var.get())
+                    dt = parse_datetime(self.received_after_var.get(), end_of_day=False)
                     if not dt:
                         raise ValueError("Неверный формат даты 'получено после'")
                     filters['received_after'] = dt
                 if self.received_before_var.get().strip():
-                    dt = parse_datetime(self.received_before_var.get())
+                    dt = parse_datetime(self.received_before_var.get(), end_of_day=True)
                     if not dt:
                         raise ValueError("Неверный формат даты 'получено до'")
                     filters['received_before'] = dt
@@ -2521,8 +2580,9 @@ class PSTSearchApp(Tk):
                 if not domains:
                     raise ValueError("Файл доменов пуст.")
                 params['domains'] = domains
-                if self.domains_date_range_var.get().strip():
-                    params['date_range'] = parse_date_range(self.domains_date_range_var.get())
+                dr = build_date_bounds(self.domains_date_after_var.get(), self.domains_date_before_var.get())
+                if dr:
+                    params['date_range'] = dr
 
             elif mode == 'emails':
                 if not self.emails_file_var.get().strip():
@@ -2533,8 +2593,9 @@ class PSTSearchApp(Tk):
                 if not emails:
                     raise ValueError("Файл с email-адресами пуст.")
                 params['emails'] = emails
-                if self.emails_date_range_var.get().strip():
-                    params['date_range'] = parse_date_range(self.emails_date_range_var.get())
+                dr = build_date_bounds(self.emails_date_after_var.get(), self.emails_date_before_var.get())
+                if dr:
+                    params['date_range'] = dr
 
             else:  # phrases
                 if not self.phrases_file_var.get().strip():
@@ -2544,8 +2605,9 @@ class PSTSearchApp(Tk):
                 if not phrases:
                     raise ValueError("Файл фраз пуст.")
                 params['phrases'] = phrases
-                if self.phrases_date_range_var.get().strip():
-                    params['date_range'] = parse_date_range(self.phrases_date_range_var.get())
+                dr = build_date_bounds(self.phrases_date_after_var.get(), self.phrases_date_before_var.get())
+                if dr:
+                    params['date_range'] = dr
 
         except Exception as e:
             messagebox.showerror("Ошибка в параметрах", str(e))
@@ -2601,9 +2663,12 @@ class PSTSearchApp(Tk):
             'domains_file': normalize_path(self.domains_file_var.get()),
             'emails_file': normalize_path(self.emails_file_var.get()),
             'phrases_file': normalize_path(self.phrases_file_var.get()),
-            'domains_date_range': self.domains_date_range_var.get(),
-            'emails_date_range': self.emails_date_range_var.get(),
-            'phrases_date_range': self.phrases_date_range_var.get(),
+            'domains_date_after': self.domains_date_after_var.get(),
+            'domains_date_before': self.domains_date_before_var.get(),
+            'emails_date_after': self.emails_date_after_var.get(),
+            'emails_date_before': self.emails_date_before_var.get(),
+            'phrases_date_after': self.phrases_date_after_var.get(),
+            'phrases_date_before': self.phrases_date_before_var.get(),
             'verbose': self.verbose_var.get(),
             'deduplicate': self.deduplicate_var.get(),
         }
@@ -2622,6 +2687,17 @@ class PSTSearchApp(Tk):
                         )
                 except Exception:
                     pass
+
+    @staticmethod
+    def _unpack_legacy_date_range(config, after_key, before_key, legacy_key, fallback_legacy=''):
+        """Загружает пару дат (после, до) с поддержкой старого формата 'ДД-ММ-ГГГГ:ДД-ММ-ГГГГ'."""
+        if after_key in config or before_key in config:
+            return config.get(after_key, ''), config.get(before_key, '')
+        legacy_val = (config.get(legacy_key) or fallback_legacy or '').strip()
+        if ':' in legacy_val:
+            parts = legacy_val.split(':', 1)
+            return parts[0].strip(), parts[1].strip()
+        return '', ''
 
     def load_config(self):
         config_path = self.get_config_path()
@@ -2648,10 +2724,24 @@ class PSTSearchApp(Tk):
             self.domains_file_var.set(normalize_path(config.get('domains_file', '')))
             self.emails_file_var.set(normalize_path(config.get('emails_file', '')))
             self.phrases_file_var.set(normalize_path(config.get('phrases_file', '')))
+
             legacy_dr = config.get('date_range', '')
-            self.domains_date_range_var.set(config.get('domains_date_range', legacy_dr))
-            self.emails_date_range_var.set(config.get('emails_date_range', legacy_dr))
-            self.phrases_date_range_var.set(config.get('phrases_date_range', legacy_dr))
+            d_after, d_before = self._unpack_legacy_date_range(
+                config, 'domains_date_after', 'domains_date_before', 'domains_date_range', legacy_dr
+            )
+            e_after, e_before = self._unpack_legacy_date_range(
+                config, 'emails_date_after', 'emails_date_before', 'emails_date_range', legacy_dr
+            )
+            p_after, p_before = self._unpack_legacy_date_range(
+                config, 'phrases_date_after', 'phrases_date_before', 'phrases_date_range', legacy_dr
+            )
+            self.domains_date_after_var.set(d_after)
+            self.domains_date_before_var.set(d_before)
+            self.emails_date_after_var.set(e_after)
+            self.emails_date_before_var.set(e_before)
+            self.phrases_date_after_var.set(p_after)
+            self.phrases_date_before_var.set(p_before)
+
             self.verbose_var.set(config.get('verbose', False))
             self.deduplicate_var.set(config.get('deduplicate', True))
 
