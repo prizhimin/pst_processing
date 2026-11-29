@@ -1615,6 +1615,61 @@ class LogWindow(Toplevel):
 
 
 # ----------------------------------------------------------------------
+# Класс для окна инструкции пользователя (F1)
+# ----------------------------------------------------------------------
+class HelpWindow(Toplevel):
+    HELP_TEXT = """ИНСТРУКЦИЯ ПОЛЬЗОВАТЕЛЯ — «ПОИСК В ФАЙЛАХ PST» (F1)
+
+1. ОБЩИЕ НАСТРОЙКИ (ВЕРХНИЕ ПОЛЯ ВСЕХ ВКЛАДОК)
+- «PST источник»: выберите один .pst-файл («Файл») или папку («Папка») для рекурсивного обхода всех подпапок и архивов. Пустые файлы (0 байт) пропускаются автоматически.
+- «Выходная папка»: каталог, куда будут сохраняться выгруженные письма (.txt), папки с вложениями и итоговый сводный отчёт.
+- «Пропускать дубликаты»: сверяет письма по Message-ID (или по хешу отправителя, темы, даты и текста), включая уже лежащие в «Выходная папка».
+- «Подробный лог»: выводит в журнал прогресс каждые 500 сообщений, пропущенные дубли и отладочные сообщения.
+- «Загрузить настройки» / «Сохранить настройки»: сохраняют параметры в pst_search_config.json рядом с программой.
+
+2. ВКЛАДКА «СТАНДАРТНЫЙ»
+- «Отправитель» и «Получатель»: поиск подстроки без учёта регистра.
+- «Условие (если заполнены оба)»:
+  * «Отправитель ИЛИ получатель» — подходит письмо, где совпал отправитель или получатель.
+  * «И отправитель, И получатель» — должны совпасть оба поля.
+- «Тема» и «Тело письма»: поиск подстроки без учёта регистра.
+- «Отправлено (после / до)» и «Получено (после / до)»: форматы YYYY-MM-DD HH:MM:SS, YYYY-MM-DD, DD.MM.YYYY, DD-MM-YYYY. Для верхней границы «до» при указании только даты берётся конец дня (23:59:59) по GMT+3.
+- «Часы (отправка / получение)»: диапазон часов в формате HH-HH (например, 8-17) по GMT+3.
+
+3. ВКЛАДКИ «ПО ДОМЕНАМ», «ПО EMAIL-АДРЕСАМ» И «ПО ФРАЗАМ»
+- Выберите .txt-файл со списком критериев (по одному значению на строку, кодировка UTF-8). В блоке «Сводка по файлу критериев» отобразится число уникальных записей и примеры.
+- «Дата (после / до)» (опционально): ограничивает выборку по датам отправки/получения в GMT+3.
+
+4. УПРАВЛЕНИЕ И РЕЗУЛЬТАТЫ
+- «Запуск» — старт многопоточного поиска; «Стоп» — безопасная остановка; «Журнал» — окно хода выполнения.
+- По завершении в выходной папке создаётся сводный отчёт Search_Report_<дата_время>.xlsx (или .csv, если не установлен openpyxl) с относительными ссылками на письма и вложения.
+"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Инструкция пользователя (F1)")
+        self.geometry("760x560")
+        self.minsize(640, 400)
+        self.transient(parent)
+
+        text_frame = ttk.Frame(self)
+        text_frame.pack(fill=BOTH, expand=True, padx=8, pady=(8, 4))
+
+        self.text = Text(text_frame, wrap=WORD, font=("Segoe UI", 10), padx=8, pady=8)
+        self.text.insert("1.0", self.HELP_TEXT.strip())
+        self.text.config(state=DISABLED)
+        self.text.pack(side=LEFT, fill=BOTH, expand=True)
+
+        scrollbar = ttk.Scrollbar(text_frame, command=self.text.yview)
+        scrollbar.pack(side=RIGHT, fill=Y)
+        self.text.config(yscrollcommand=scrollbar.set)
+
+        btn_frame = ttk.Frame(self)
+        btn_frame.pack(fill=X, padx=8, pady=(0, 8))
+        ttk.Button(btn_frame, text="Закрыть", command=self.destroy).pack(side=RIGHT)
+
+
+# ----------------------------------------------------------------------
 # Поток для поиска с пулом потоков
 # ----------------------------------------------------------------------
 class SearchThread(threading.Thread):
@@ -2081,6 +2136,7 @@ class PSTSearchApp(Tk):
         self.stop_event = threading.Event()
         self.search_thread = None
         self.log_window = None
+        self.help_window = None
 
         self.mode_var = StringVar(value="standard")
         self.source_var = StringVar()
@@ -2116,6 +2172,7 @@ class PSTSearchApp(Tk):
         self.grid_columnconfigure(0, weight=1)
 
         self.create_widgets()
+        self.bind_all("<F1>", lambda event: self.show_help())
         self.load_config()
         self.after(100, self.process_log_queue)
 
@@ -2472,6 +2529,14 @@ class PSTSearchApp(Tk):
             self.log_window = LogWindow(self)
         else:
             self.log_window.show()
+
+    def show_help(self):
+        if self.help_window is None or not self.help_window.winfo_exists():
+            self.help_window = HelpWindow(self)
+        else:
+            self.help_window.deiconify()
+            self.help_window.lift()
+            self.help_window.focus_force()
 
     def log(self, msg):
         if self.log_window and self.log_window.winfo_exists():
